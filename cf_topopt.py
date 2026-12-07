@@ -394,13 +394,21 @@ def optimize_support(h=1.0, vf=0.17):
         solids["clamp_" + j["name"]] = CP.cf_joint_clamps(j).intersection(domain)
 
     m = T2.Mesh(h, True, geom=(domain, solids))
-    # 构建载荷（同 topopt2d + 反向横梁工况 + slot_bearing_arms）
-    s, n, top, lipback, add, press = T2.load_tools(m)
+    # 构建载荷（严格对齐三维中段断开 + 头尾加载 + slot_bearing_arms + 反向横梁工况）
+    s, n, top, lipback, add, _ = T2.load_tools(m)
+    in_mid = (s > mid[0]) & (s < mid[1])
+    top = top & ~in_mid
+    assert not np.any(top & in_mid)
+
+    def press_cf(Fv, s0, s1, Fm):
+        add(top & (s >= s0) & (s <= s1), -Fm * np.cos(P.TH) * P.N, Fv)
+        add(lipback, -Fm * np.sin(P.TH) * P.U, Fv)
+
     F, names = [], []
     new = lambda: np.zeros(m.ndof)
-    f = new(); press(f, 5, mid[0], 0.5 * P.W1); press(f, mid[1], P.S_END, 0.5 * P.W1); F.append(f); names.append("自重")
-    f = new(); press(f, 10, 40, P.F_PRESS); F.append(f); names.append("前压")
-    f = new(); press(f, 175, P.S_END, P.F_PRESS); F.append(f); names.append("后压")
+    f = new(); press_cf(f, 5, P.S_END, 0.7 * P.W1); press_cf(f, 180, P.S_END, 0.3 * P.W1); F.append(f); names.append("自重")
+    f = new(); press_cf(f, 10, 40, P.F_PRESS); F.append(f); names.append("前压")
+    f = new(); press_cf(f, 175, P.S_END, P.F_PRESS); F.append(f); names.append("后压")
     f = new(); add(top & (s >= 185) & (s <= P.S_END), (P.F_PUSH, 0), f); F.append(f); names.append("后推")
     f = new(); add(lipback, (-P.F_PUSH, 0), f); F.append(f); names.append("前推")
     f = new(); add(lipback, -P.F_LIP_IMPACT * P.U, f); F.append(f); names.append("前挡冲击")
@@ -477,8 +485,8 @@ def _link_contacts(info, m):
         sx = -1 if side == "L" else 1
         af = UE if side == "L" else UE + L
         dv = m.yn - VC[k]
-        sh = np.isclose(m.xn, af) & (np.abs(dv) <= BH2 + tol) & (np.abs(dv) >= P.SLOT_A / 2 - tol)
-        sh &= (lr | ur) if side == "L" else (ll | ul)
+        sh = (np.abs(m.xn - af) < 0.75 * h) & (np.abs(dv) <= BH2 + tol) & (np.abs(dv) >= P.SLOT_A / 2 - tol)
+        sh &= ((lr | ur) & ~(ll | ul)) if side == "L" else ((ll | ul) & ~(lr | ur))
         for n_ in np.nonzero(sh)[0]:
             out.append((2 * n_, sx, (side, k), "台肩"))
         inx = (sx * (m.xn - af) >= -tol) & (sx * (m.xn - af) <= CP.T_CF + tol)
@@ -513,8 +521,8 @@ def optimize_link(part, h=1.0, vf=0.22):
                           one(("R", 0), {"u": ("force", f2), "v": ("fix", 0), "t": ("fix", 0)}),
                           one(("R", 1), {"u": ("force", f2), "v": ("fix", 0), "t": ("fix", 0)})]),
             ("前后错动", 1.0, [one(("L", 0), fx), one(("R", 0), fx),
-                             one(("L", 1), {"u": ("force", 0), "v": ("force", f2), "t": ("fix", 0)}),
-                             one(("R", 1), {"u": ("force", 0), "v": ("force", -f2), "t": ("fix", 0)})]),
+                             one(("L", 1), {"u": ("fix", 0), "v": ("force", f2), "t": ("fix", 0)}),
+                             one(("R", 1), {"u": ("fix", 0), "v": ("force", -f2), "t": ("fix", 0)})]),
             ("左支撑绕法线正转", 0.25, [([("L", 0), ("L", 1)], {"u": ("force", 0), "v": ("force", 0), "t": ("force", 2000.0)}),
                                        ([("R", 0), ("R", 1)], fx)]),
             ("左支撑绕法线反转", 0.25, [([("L", 0), ("L", 1)], {"u": ("force", 0), "v": ("force", 0), "t": ("force", -2000.0)}),
@@ -543,6 +551,27 @@ def optimize_link(part, h=1.0, vf=0.22):
     jt = [c[2] for c in cons]
     node = dof // 2
     isu = (dof % 2) == 0
+    Rp = np.zeros((len(cons), 3))
+    Rp[isu, 0] = 1.0
+    Rp[isu, 2] = -0.01 * (m.yn[node[isu]] - info["V0"])
+    Rp[~isu, 1] = 1.0
+    Rp[~isu, 2] = 0.01 * (m.xn[node[~isu]] - (UE + L / 2.0))
+
+    def _ensure_rank_2d(act, ten, nadd=4):
+        act = act.copy()
+        for _ in range(12):
+            A = Rp[act]
+            w, V = np.linalg.eigh(A.T @ A) if A.shape[0] else (np.zeros(3), np.eye(3))
+            bad = w < 1e-9 * max(float(w.max()), 1e-300)
+            if not bad.any():
+                return act
+            rel = np.flatnonzero(~act)
+            if not rel.size:
+                return act
+            sc = np.abs(Rp[rel] @ V[:, bad]).max(1)
+            cand = rel[sc > 0.3 * sc.max()]
+            act[cand[np.argsort(ten[cand])[:nadd]]] = True
+        return act
 
     groups = []
     F_cols = []
@@ -578,7 +607,9 @@ def optimize_link(part, h=1.0, vf=0.22):
         fixq = np.array(fixq, int)
         freeq = np.setdiff1d(np.arange(N), fixq)
         act_c = np.ones(len(cons), bool)
-        for _ in range(40):
+        seen = set()
+        act_conv = False
+        for it_c in range(60):
             rows, cols, vals = [], [], []
             for i in np.nonzero(act_c)[0]:
                 idx = [dof[i]] + [m.ndof + 3 * bidx[i] + c for c in range(3)]
@@ -598,28 +629,29 @@ def optimize_link(part, h=1.0, vf=0.22):
             U_s = X[:m.ndof]
             q_s = X[m.ndof:].reshape(nb, 3)
             us = np.einsum("ij,ij->i", R, q_s[bidx])
-            pen = n_dir * (U_s[dof] - us)
-            lam = -kp * np.where(act_c, pen, 0.0)
-            act_new = act_c.copy()
-            act_new[act_c & (lam < -1e-9)] = False
-            act_new[~act_c & (pen > 1e-9)] = True
-            if np.array_equal(act_new, act_c):
+            pen = n_dir * (U_s[dof] - us)           # > 0: 穿进支撑
+            ten = -kp * pen
+            act_new = _ensure_rank_2d(pen > 0.0, ten)
+            seen.add(act_c.tobytes())
+            if np.array_equal(act_new, act_c) or act_new.tobytes() in seen:
+                act_conv = True
                 break
             act_c = act_new
+        assert act_conv, f"{part} 工况 {nm} 主动集接触未收敛"
 
-        # 线性化边界条件与外力：固定支撑的活跃接触点约束，受载支撑的活跃接触力加到网格节点上
-        fixed_dofs = []
+        fc = np.where(act_c, -kp * pen * n_dir, 0.0)
+        # 线性化边界条件与外力（按自由度分量逐方向检查，对齐 panel_contact.py / link3d.py）
+        fixdir = np.array([
+            bodies[b][1]["u" if u_ else "v"][0] == "fix"
+            for b, u_ in zip(bidx, isu)
+        ], dtype=bool)
+        fixed_dofs = np.unique(dof[act_c & fixdir])
+        assert fixed_dofs.size > 0, f"{part} 工况 {nm} 无约束接触自由度"
         f_col = np.zeros(m.ndof, dtype=np.float64)
-        for b, (jlist, ctrl) in enumerate(bodies):
-            is_fixed_body = all(v[0] == "fix" for v in ctrl.values())
-            sel = np.nonzero(act_c & (bidx == b))[0]
-            if is_fixed_body:
-                fixed_dofs.append(dof[sel])
-            else:
-                for i in sel:
-                    f_col[dof[i]] += lam[i] * n_dir[i]
-        fixed_dofs = np.unique(np.concatenate(fixed_dofs)) if fixed_dofs else np.array([], int)
+        for i in np.nonzero(act_c & ~fixdir)[0]:
+            f_col[dof[i]] += fc[i]
         free_dofs = np.setdiff1d(np.arange(m.ndof), fixed_dofs)
+        print(f"  [{part} 接触线性化] {nm}: {it_c + 1} iters, 活跃={int(act_c.sum())}/{len(cons)}, 约束DOF={fixed_dofs.size}", flush=True)
         groups.append((f_col[:, None], free_dofs, np.array([ci])))
         F_cols.append(f_col)
         w_list.append(w_c)
