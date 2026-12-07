@@ -14,7 +14,8 @@
 import argparse
 import numpy as np
 import shapely
-from shapely.geometry import LineString, MultiPolygon, Polygon
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+from shapely.geometry.polygon import orient
 from scipy.spatial import cKDTree
 
 import cf_params as CP
@@ -131,6 +132,181 @@ def extract_cfc_paths(poly, n_loops=2, fff_wall=CP.FFF_LINE_W, cfc_w=CP.CFC_LINE
         cfc_area_mm2=round(total_len * cfc_w, 2),
         min_r_body=round(float(min_r_body), 2) if np.isfinite(min_r_body) else None,
         min_r_hole=round(float(min_r_hole), 2) if np.isfinite(min_r_hole) else None,
+    )
+
+
+def _dense_ring_pts(coords, ds=0.35):
+    """将闭合多边形环重采样为等间距开点列 (N, 2)（不含重复末点）。"""
+    pts0 = np.asarray(coords, dtype=np.float64)
+    if len(pts0) < 4:
+        return None
+    if np.linalg.norm(pts0[0] - pts0[-1]) > 1e-6:
+        pts0 = np.vstack([pts0, pts0[0:1]])
+    ls = LineString(pts0)
+    L = float(ls.length)
+    if L < 1e-4:
+        return None
+    n = max(16, int(np.ceil(L / ds)))
+    us = np.linspace(0.0, L, n, endpoint=False)
+    pts = np.array([[ls.interpolate(u).x, ls.interpolate(u).y] for u in us], dtype=np.float64)
+    return pts
+
+
+def _pick_seam_index(pts):
+    """选择弯曲最小（最长直线段中点，或曲率半径最大处）的点作为起/落纤接缝索引。"""
+    n = len(pts)
+    p_prev = np.roll(pts, 2, axis=0)
+    p_next = np.roll(pts, -2, axis=0)
+    v1 = pts - p_prev
+    v2 = p_next - pts
+    l1 = np.hypot(v1[:, 0], v1[:, 1])
+    l2 = np.hypot(v2[:, 0], v2[:, 1])
+    cross = np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0])
+    curv = cross / np.maximum(l1 * l2 * (l1 + l2), 1e-9)
+    # 平滑局部曲率并优先选靠近上边/直线段中点（与 Rocket Slicer 一致避开尖角）
+    idx_flat = int(np.argmin(curv))
+    flat_mask = curv <= max(float(np.min(curv)) * 2.0, 1e-4)
+    if np.any(flat_mask):
+        # 在最平直点里选 Y 最大偏右附近，尽量远离圆角过渡
+        cand = np.flatnonzero(flat_mask)
+        idx_flat = int(cand[np.argmax(pts[cand, 1] + 0.1 * pts[cand, 0])])
+    return idx_flat
+
+
+def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_track_len=None, ds_curve=0.35):
+    """
+    将多圈同心连续碳纤闭环螺旋连通为单一连续开链轨迹（避免短环低于切刀距 58 mm，对齐 Rocket Slicer）：
+      - outer_plastic_w 默认采用 ROCKET_SPEC 双圈 FFF 外壁厚 2 × 0.42 = 0.84 mm；
+      - 对外轮廓（CCW）与每个内孔（CW）分别抽取 k = 0..n_loops-1 圈，按邻近关系配对后，
+        在平直段或最缓位置经 45° 斜渡段接成单条连续轨，丢弃总长 < min_track_len (68 mm) 的孤立轨。
+    返回 dict(tracks=[{pts, is_hole, n_loops_used, length}], channel_poly, dropped, total_len_mm)
+    """
+    spec = CP.ROCKET_SPEC
+    if outer_plastic_w is None:
+        outer_plastic_w = spec["outer_walls"] * spec["fff_wall_w"]
+    if cfc_w is None:
+        cfc_w = spec["cfc_w"]
+    if min_track_len is None:
+        min_track_len = spec["min_track_len"]
+
+    # 收集每一圈的 (coords, is_hole, parent_center) 环
+    rings_by_loop = []
+    for k in range(n_loops):
+        off = outer_plastic_w + (k + 0.5) * cfc_w
+        eroded = poly.buffer(-off, join_style=1, quad_segs=24)
+        k_rings = []
+        for p in _polys(eroded):
+            p = orient(p, 1.0)
+            pts_ext = _dense_ring_pts(p.exterior.coords, ds=ds_curve)
+            if pts_ext is not None:
+                k_rings.append(dict(pts=pts_ext, is_hole=False, ls=LineString(np.vstack([pts_ext, pts_ext[0:1]]))))
+            for hole in p.interiors:
+                # 内孔保持顺时针（从内孔边缘向外扩张的同心环）
+                h_coords = list(hole.coords)[::-1] if Polygon(hole).exterior.is_ccw else list(hole.coords)
+                pts_h = _dense_ring_pts(h_coords, ds=ds_curve)
+                if pts_h is not None:
+                    k_rings.append(dict(pts=pts_h, is_hole=True, ls=LineString(np.vstack([pts_h, pts_h[0:1]]))))
+        rings_by_loop.append(k_rings)
+
+    if not rings_by_loop or not rings_by_loop[0]:
+        return dict(tracks=[], channel_poly=Polygon(), dropped=[], total_len_mm=0.0)
+
+    # 将 k >= 1 的环按同性质（外/孔）且中心线间距 ≈ cfc_w 配对到 k = 0 家族
+    families = [[r] for r in rings_by_loop[0]]
+    for k in range(1, len(rings_by_loop)):
+        used = set()
+        for fam in families:
+            if len(fam) != k:
+                continue
+            prev = fam[-1]
+            best_j, best_d = None, 1e9
+            for j, cand in enumerate(rings_by_loop[k]):
+                if j in used or cand["is_hole"] != prev["is_hole"]:
+                    continue
+                d = float(prev["ls"].hausdorff_distance(cand["ls"]))
+                if d < best_d and d < max(3.5 * cfc_w, 4.0):
+                    best_d = d
+                    best_j = j
+            if best_j is not None:
+                fam.append(rings_by_loop[k][best_j])
+                used.add(best_j)
+        # 若 k 圈出现合并分裂但满足最小长度的新环，暂忽略以保持 1-to-1 同心族（支架结构杆均清晰成族）
+
+    tracks = []
+    dropped = []
+    chan_polys = []
+
+    for fam in families:
+        # 从最外环 r0 开始拼接：r0[seam0..end] -> r1[entry..seam1..end] -> ... -> 回到首点前短停留闭合
+        seam0 = _pick_seam_index(fam[0]["pts"])
+        pts_list = []
+        r0 = np.roll(fam[0]["pts"], -seam0, axis=0)
+        # 首圈走一完整圈并在接缝后略微错位进入次圈（~1.2 * cfc_w 过渡斜段）
+        if len(fam) == 1:
+            seq = np.vstack([r0, r0[0:1]])
+        else:
+            r0_closed = np.vstack([r0, r0[0:1]])
+            cur_end = r0_closed[-1]
+            # 沿切向略退 1.2*cfc_w 给斜渡留空间
+            dvec = r0[1] - r0[0]
+            dlen = float(np.hypot(dvec[0], dvec[1]))
+            step_gap = max(1.0, 1.2 * cfc_w)
+            pts_list.append(r0_closed[:-1])
+            for m_idx in range(1, len(fam)):
+                rm = fam[m_idx]["pts"]
+                # 在 rm 上找距离 cur_end 最近点的下一段（向前移动 step_gap 形成 45° 斜渡）
+                dists = np.hypot(rm[:, 0] - cur_end[0], rm[:, 1] - cur_end[1])
+                j0 = int(np.argmin(dists))
+                rm_rot = np.roll(rm, -j0, axis=0)
+                # 沿 rm_rot 累计弧长推进 step_gap，使过渡斜线约 45°
+                seg_l = np.hypot(np.diff(rm_rot[:, 0], append=rm_rot[0, 0]),
+                                 np.diff(rm_rot[:, 1], append=rm_rot[0, 1]))
+                cum_s = np.cumsum(seg_l)
+                adv = int(np.searchsorted(cum_s, step_gap))
+                adv = min(max(adv, 1), len(rm_rot) - 2)
+                rm_shifted = np.roll(rm_rot, -adv, axis=0)
+                # 确保方向一致（同向点积 > 0）；若反向则翻转
+                t_prev = cur_end - fam[m_idx - 1]["pts"][seam0 - 1 if m_idx == 1 else 0]
+                if len(pts_list[-1]) >= 2:
+                    t_prev = pts_list[-1][-1] - pts_list[-1][-2]
+                t_next = rm_shifted[1] - rm_shifted[0]
+                if float(np.dot(t_prev, t_next)) < 0.0:
+                    rm_shifted = np.vstack([rm_shifted[0:1], rm_shifted[1:][::-1]])
+                # 结束于接入点前 1 个步距（避免与前导重迭）
+                if m_idx == len(fam) - 1:
+                    rm_seq = np.vstack([rm_shifted, rm_shifted[0:1]])
+                else:
+                    rm_seq = rm_shifted
+                pts_list.append(rm_seq)
+                cur_end = rm_seq[-1]
+            seq = np.vstack(pts_list)
+
+        # 去重零长度相邻点
+        keep = [0]
+        for idx_p in range(1, len(seq)):
+            if np.hypot(seq[idx_p, 0] - seq[keep[-1], 0], seq[idx_p, 1] - seq[keep[-1], 1]) > 1e-4:
+                keep.append(idx_p)
+        seq = seq[keep]
+        ls_seq = LineString(seq)
+        tot_len = float(ls_seq.length)
+        if tot_len < min_track_len:
+            dropped.append(round(tot_len, 2))
+            continue
+        chan_polys.append(ls_seq.buffer(0.5 * cfc_w, cap_style=1, join_style=1))
+        tracks.append(dict(
+            pts=seq,
+            is_hole=bool(fam[0]["is_hole"]),
+            n_loops_used=len(fam),
+            length=round(tot_len, 3),
+        ))
+
+    channel_poly = shapely.unary_union(chan_polys).buffer(0) if chan_polys else Polygon()
+    total_len_mm = round(float(sum(t["length"] for t in tracks)), 2)
+    return dict(
+        tracks=tracks,
+        channel_poly=channel_poly,
+        dropped=dropped,
+        total_len_mm=total_len_mm,
     )
 
 
@@ -396,6 +572,15 @@ def _selftest():
           f"中段直线纤维角误差均值={ang_err_deg.mean():.2f}°", flush=True)
     assert rel_err < 0.03, f"CFC 体积误差过大: {rel_err}"
     assert ang_err_deg.mean() < 1.5, f"角度误差过大: {ang_err_deg.mean()}"
+
+    # 测试 80×24×3.2 带 Ø10 孔标定件的螺旋连圈 CFC 抽取（对齐 Rocket Slicer）
+    outer = shapely.geometry.box(-40, -12, 40, 12).buffer(-4.0, join_style=1, quad_segs=24).buffer(4.0, join_style=1, quad_segs=24)
+    calib = outer.difference(Point(20.0, 0.0).buffer(5.0, quad_segs=48))
+    sp = spiralize_cfc_tracks(calib, n_loops=2)
+    print(f"标定板螺旋连圈自检: 轨数={len(sp['tracks'])}, 各长={[t['length'] for t in sp['tracks']]}, "
+          f"丢弃={sp['dropped']}, 总长={sp['total_len_mm']} mm", flush=True)
+    assert len(sp["tracks"]) == 2, f"标定板应有外圈+Ø10孔共2条螺旋连续轨，实际={len(sp['tracks'])}"
+    assert all(t["n_loops_used"] == 2 and t["length"] >= CP.ROCKET_SPEC["min_track_len"] for t in sp["tracks"])
     print("cf_fiber.py 自检通过!", flush=True)
 
 

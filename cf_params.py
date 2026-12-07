@@ -191,3 +191,75 @@ def ortho_D2d_local(mat=CFC_MAT):
         [nu12 * E2 / den, E2 / den, 0.0],
         [0.0, 0.0, G12],
     ], dtype=np.float64)
+
+
+# ---------------- FibreSeeker 3 / Rocket Slicer v1.4.1 实机 G-code 标定规范 ----------------
+# 由实切标定样本 (sample_rocket.gcode ; SESSION JSON 与逐行轨迹) 精确解出：
+ROCKET_SPEC = dict(
+    printer="FibreSeeker 3",
+    bed_size=(305.0, 305.0, 245.0),
+    bed_center=(152.5, 152.5),
+    # 实机层高与线宽（mm）
+    first_lh=0.20,
+    lh=0.24,
+    first_fiber_lh=0.20,
+    fff_wall_w=0.42,
+    fff_solid_w=0.40,
+    fff_infill_w=0.45,
+    fff_skirt_w=0.54,
+    cfc_w=0.80,                     # InsetXFEWMM = 0.80 mm (连续碳纤真实共挤道宽)
+    outer_walls=2,                  # 标定件外墙（Inset0 + InsetXP）实效塑料墙厚 ~0.84–1.0 mm
+    inner_retaining_walls=1,        # 碳纤内侧挡墙 1 圈 (0.42 mm)
+    w_min_1loop=3.28,               # 2*(2*0.42) + 2*0.80 = 3.28 mm
+    w_min_2loop=4.88,               # 2*(2*0.42) + 4*0.80 = 4.88 mm
+    # 相对挤出率（M83，1.75 mm 丝，对应 0.24 mm 标准层高；首层 0.20 mm 按比例缩放）
+    e_wall_per_mm=0.03309177,
+    e_solid_per_mm=0.03477303,
+    e_infill_per_mm=0.03976205,
+    e_skirt_per_mm=0.04959881,
+    v_per_mm=0.04753293,
+    v_per_mm_first_fiber=0.052,
+    v_per_mm_prime=0.070,
+    v_after_cut_mult=0.7225,        # FiberAfterCutExtrusionMultP = 0.7225（M2800 切纤后只挤 V 且降为 0.7225 倍）
+    u_per_mm=1.0,                   # X-CCF 进丝与路径弧长 1:1
+    xccf_g_per_m=0.102,             # LinearDensity = 102.0 (X-CCF 1K 0.102 g/m)
+    petg_rho=1.27,
+    # 切刀与纤维起止段控制（mm）
+    cut_distance=58.0,
+    post_cut_len=57.0,              # M2800 + 0.2 mm G0 微进后精确铺完剩余 57.0 mm 自由碳纤
+    post_cut_micro_advance=0.20,
+    fiber_restart_len=55.0,         # FiberRestartLength = 55.0 mm (U55 预送丝)
+    min_track_len=68.0,             # 最小可切双圈螺旋连续轨道总长 (anchor 6.6 + tension 2.0 + release 2.0 + post_cut 57.0)
+    anchor_len_0=0.60,
+    anchor_len_1=6.00,
+    tension_len=2.00,
+    tension_u_mult=0.50,
+    release_u_mult=1.50,
+    nozzle_contact_r=0.60,          # NozzleContactRadius = 0.60 mm（喷嘴内孔圆角转向切向补偿）
+    iron_len=7.40,                  # 终点 V-1 后沿切向无挤出熨平 7.40 mm
+    z_hop_fiber=1.0,
+    z_hop_plastic=0.4,
+    z_lift_toolchange=5.0,
+    # 温度与冷却（°C, PWM 0..255）
+    t_plastic=250,
+    t_plastic_wait=120,
+    t_fiber=270,
+    t_fiber_wait=150,
+    t_bed=75,
+    # 进给速度（mm/min）
+    f_travel=30000,
+    f_z=600,
+    f_wall_outer=9000,
+    f_wall_inner=12000,
+    f_solid=9000,
+    f_infill=12000,
+    f_fiber_anchor=240,
+    f_fiber_straight=1800,
+    f_fiber_curve=120,
+    f_fiber_post_straight=480,
+    f_fiber_post_curve=120,
+    f_fiber_iron=300,
+    f_u_restart=1500,
+    f_v_retract=600,
+    f_e_retract=1200,
+)
