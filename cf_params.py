@@ -1,0 +1,193 @@
+"""
+FibreSeeker 3 连续碳纤维（X-CCF）共挤工艺与产品几何参数（单位：mm, N, MPa, g）
+
+与短切碳纤（PACF/PETG-CF）的本质区别：
+- 连续碳纤维仅在 XY 打印平面内沿纤维走线切向具有极高模量与强度（PETG+X-CCF 实测 E1 = 82 GPa, σ1t = 859 MPa），
+  横向与 Z 向层间仍由热塑性基体控制（E2 ≈ 3.0 GPa, E3 ≈ 1.5 GPa, G13 = G23 ≈ 0.7 GPa）。
+- 因此产品采用 2.5D 平直/台阶棱柱 + 上下连续碳纤维夹芯（Sandwich）铺层，确保纤维在主要承力平面内
+  无切断闭环走线，并配合现有「刚性插指 + 纯塑 U 形卡子」接口保持弹性锁止。
+"""
+import numpy as np
+import shapely
+from shapely.geometry import Polygon, box
+import params as P
+
+# ---------------- FibreSeeker 3 设备与工艺参数 ----------------
+PRINTER = "FibreSeeker 3"
+BED_W, BED_D, BED_H = 300.0, 300.0, 245.0
+
+FFF_NOZZLE = 0.4          # FFF 塑料喷嘴直径
+CFC_NOZZLE = 0.7          # CFC 连续纤维共挤喷嘴直径
+FFF_LINE_W = 0.42         # FFF 外壁挤出线宽
+CFC_LINE_W = 0.68         # CFC 连续纤维单道共挤宽度（含基体包覆）
+FFF_LH = 0.16             # FFF 微层高（mm）
+CFC_LH = 0.32             # CFC 宏观复合层高（= 2 × FFF_LH）
+
+# 连续纤维 DFM 规则
+W_MIN_CFC = 3.0           # 最小可绕闭环结构杆宽（0.42*2 + 0.68*2 = 2.20 mm 单圈闭环 + 裕量）
+W_REC_2LOOP = 3.6         # 推荐双圈闭环主承力杆宽（0.42*2 + 0.68*4 = 3.56 mm）
+R_MIN_CFC = 2.0           # 连续纤维平滑转弯最小内倒圆半径
+L_MIN_CFC = 30.0          # 最小有效连续纤维闭环周长（低于此值 Aura 易跳过或切纤）
+
+# ---------------- 材料参数 ----------------
+# 纯塑基体（PETG，层间模量按 KZ=0.5 折减）
+PETG_MAT = dict(
+    name="PETG",
+    E=2500.0,
+    nu=0.35,
+    kz=0.50,
+    rho=1.24,             # g/cm³
+)
+
+# 连续碳纤维共挤复合道（X-CCF 1K + PETG，体积分数 ~60%）
+# 实测 coupon 均值 E1 = 82 GPa, σ1t = 859 MPa；设计取保守折减（考虑孔隙率与铺层波动）
+CFC_MAT = dict(
+    name="X-CCF+PETG",
+    E1=65000.0,           # 纤维轴向（设计保守值；datasheet 82000 MPa）
+    E2=3000.0,            # 面内横向
+    E3=1500.0,            # Z 向层间（由热塑性基体和层间结合决定）
+    G12=1300.0,           # 面内剪切
+    G13=700.0,            # 层间剪切 1-3
+    G23=700.0,            # 层间剪切 2-3
+    nu12=0.30,            # 主泊松比 ν12（ε2 = -ν12 ε1）
+    nu13=0.30,
+    nu23=0.35,
+    rho=1.45,             # 复合道等效密度 g/cm³（含共挤基体）
+    xccf_g_per_m=0.115,   # 1K X-CCF 预浸碳丝线密度 g/m（其余为共挤 PETG 基体）
+    # 强度极限（MPa，保守设计值，用于 Tsai-Wu 与安全裕度校核）
+    S1_T=700.0,           # 纤维轴向拉伸（datasheet 859 MPa）
+    S1_C=400.0,           # 纤维轴向压缩
+    S2_T=35.0,            # 面内横向拉伸
+    S2_C=55.0,            # 面内横向压缩
+    S3_T=18.0,            # Z 向层间拉伸
+    S3_C=45.0,            # Z 向层间压缩
+    S12=25.0,             # 面内剪切
+    S13=18.0,             # 层间剪切
+    S23=18.0,
+)
+
+# ---------------- 纤薄化产品尺寸（保持现有插指+U形卡子接口截面不变） ----------------
+T_CF = 9.60               # 支撑新厚度 = 30 × 0.32 mm（较 PETG 15.0 mm 减薄 36%）
+N_LAYERS_SUP = int(round(T_CF / CFC_LH))    # 30 宏观层
+SPACING_CF = P.SPACING                      # 两支撑中心距仍为 220.0 mm
+HALF_CF = (SPACING_CF - T_CF) / 2.0         # 支撑内侧面 X = ±105.2 mm
+L_CF = 2.0 * HALF_CF                        # 两支撑内侧面间距 = 210.4 mm
+
+# 面板与后横梁端头保持 16.0 mm 接口高度与 30.4×16.4 mm 方槽匹配，跨中减薄为等高连续纤维桁架
+H_LINK_JOINT = P.BEAM_W                     # 16.0 mm = 50 宏观层
+H_PANEL_CF = 5.12                           # 面板跨中主体高度 = 16 宏观层（1 cap + 4 CFC + 6 芯层 + 4 CFC + 1 cap）
+H_BEAM_CF = 6.40                            # 后横梁跨中主体高度 = 20 宏观层（1 cap + 4 CFC + 10 芯层 + 4 CFC + 1 cap）
+
+# 插指轴向位置随支撑厚度 T_CF 同步缩放（保持截面径向尺寸与 U 形卡子 100% 不变）
+NOTCH_U0_CF = round(T_CF - 0.2, 4)                          # 9.4 mm
+NOTCH_U1_CF = round(T_CF + P.CLIP_T + P.CLIP_PLAY, 4)       # 14.8 mm
+FING_LEN_CF = round(NOTCH_U1_CF + 3.8, 4)                   # 18.6 mm
+ROOT_BAND_CF = 3.0                                          # 台肩固定带厚度
+
+# 支撑接口夹头加宽至 3.2 mm，以容纳完整的连续碳纤闭环
+CLAMP_WALL_CF = 3.2
+CLAMP_U0_CF = P.CLAMP_U0                                    # 12.0 mm
+KEEP_U0_CF = P.KEEP_U0                                      # 10.8 mm
+
+# 默认夹芯铺层方案
+SUP_CFC_CAP = 1           # 底/顶纯塑封表面宏观层数（1 层 = 0.32 mm = 2×0.16 mm 微层）
+SUP_CFC_SKIN = 7          # 底/顶各 7 层 CFC（2.24 mm 面板，共 14 层 CFC / 30 层）
+SUP_CORE_INFILL = 0.65    # 支撑中段 14 层纯 PETG 芯层：2 圈实心外壁 + 65% Gyroid 芯（接口夹头 100% 实心）
+PANEL_CFC_CAP = 1
+PANEL_CFC_SKIN = 4        # 面板跨中 16 层内底/顶各 4 层 CFC（1.28 mm 面板，共 8 层 CFC）
+PANEL_CORE_INFILL = 0.35  # 面板中段纯 PETG 芯层填充率（2 圈实心壁 + 35% 芯，端头插指/台肩 100% 实心）
+BEAM_CFC_CAP = 1
+BEAM_CFC_SKIN = 4         # 后横梁跨中 20 层内底/顶各 4 层 CFC（1.28 mm 面板，共 8 层 CFC）
+BEAM_CORE_INFILL = 0.40   # 后横梁中段纯 PETG 芯层填充率（2 圈实心壁 + 40% 芯，端头插指/台肩 100% 实心）
+
+
+def sandwich_layers(n_layers, n_cap=1, n_skin=5):
+    """返回长度为 n_layers 的布尔数组：True 表示该宏观层启用 CFC 连续纤维环，False 为纯 PETG 层。"""
+    arr = np.zeros(int(n_layers), dtype=bool)
+    if n_layers <= 2 * n_cap:
+        return arr
+    lo0, lo1 = n_cap, min(n_layers // 2, n_cap + n_skin)
+    hi0, hi1 = max(n_layers // 2, n_layers - n_cap - n_skin), n_layers - n_cap
+    arr[lo0:lo1] = True
+    arr[hi0:hi1] = True
+    return arr
+
+
+def cf_clip_end(sx, half=HALF_CF, yc=0.0):
+    """与 params.clip_end 截面完全一致，仅按 T_CF 同步插指长度与卡子缺口轴向位置。"""
+    def T_(u, y):
+        return (sx * (half + u), yc + y)
+
+    def B(u0, u1, y0, y1):
+        return Polygon([T_(u0, y0), T_(u1, y0), T_(u1, y1), T_(u0, y1)])
+
+    parts, cuts = [], []
+    for sy in (1, -1):
+        y0, y1 = sorted([sy * P.FING_IN, sy * (P.TENON_H / 2)])
+        parts.append(B(-1.0, FING_LEN_CF, y0, y1))
+        n0, n1 = sorted([sy * P.NECK_Y, sy * (P.TENON_H / 2 + 1.0)])
+        c = B(NOTCH_U0_CF, NOTCH_U1_CF, n0, n1)
+        cuts.append(c.buffer(-P.NOTCH_R, quad_segs=8).buffer(P.NOTCH_R, quad_segs=8) if P.NOTCH_R > 0 else c)
+    cuts.append(B(-0.5, FING_LEN_CF + 1.0, -P.FING_IN, P.FING_IN))
+    return parts, cuts
+
+
+def cf_joint_clamps(j):
+    """支撑方槽两端夹头（宽度 CLAMP_WALL_CF = 3.2 mm 以容纳连续碳纤维环），去掉方槽。"""
+    b = P.SLOT_B / 2 + CLAMP_WALL_CF
+    g = shapely.union(P._uv_box(j, CLAMP_U0_CF, P.BEAM_H / 2, -b, b),
+                      P._uv_box(j, -P.BEAM_H / 2, -CLAMP_U0_CF, -b, b))
+    return g.difference(P.joint_slot(j))
+
+
+def cf_joint_keepout(j, fill_mid=True):
+    """必须留空的部分：fill_mid=True 时保留两插指口袋，两臂之间中段交给优化。"""
+    return P.joint_keepout(j, fill_mid=fill_mid)
+
+
+def petg_D(mat=PETG_MAT):
+    """纯塑基体横观各向同性 6×6 弹性矩阵（Voigt 顺序：xx, yy, zz, xy, yz, zx）。"""
+    E, nu, kz = mat["E"], mat["nu"], mat["kz"]
+    G = E / (2.0 * (1.0 + nu))
+    S = np.zeros((6, 6), dtype=np.float64)
+    S[0, 0] = S[1, 1] = 1.0 / E
+    S[0, 1] = S[1, 0] = -nu / E
+    S[0, 2] = S[2, 0] = S[1, 2] = S[2, 1] = -nu / E
+    S[2, 2] = 1.0 / (kz * E)
+    S[3, 3] = 1.0 / G
+    S[4, 4] = S[5, 5] = 1.0 / (kz * G)
+    D = np.linalg.inv(S)
+    assert np.all(np.linalg.eigvalsh(D) > 0)
+    return D
+
+
+def ortho_D_local(mat=CFC_MAT):
+    """连续纤维共挤材料在局部坐标系 (1=纤维轴向, 2=面内横向, 3=Z层叠方向) 的 6×6 弹性矩阵（Voigt: 11,22,33,12,23,31）。"""
+    E1, E2, E3 = mat["E1"], mat["E2"], mat["E3"]
+    G12, G13, G23 = mat["G12"], mat["G13"], mat["G23"]
+    nu12, nu13, nu23 = mat["nu12"], mat["nu13"], mat["nu23"]
+    S = np.zeros((6, 6), dtype=np.float64)
+    S[0, 0] = 1.0 / E1
+    S[1, 1] = 1.0 / E2
+    S[2, 2] = 1.0 / E3
+    S[0, 1] = S[1, 0] = -nu12 / E1
+    S[0, 2] = S[2, 0] = -nu13 / E1
+    S[1, 2] = S[2, 1] = -nu23 / E2
+    S[3, 3] = 1.0 / G12
+    S[4, 4] = 1.0 / G23
+    S[5, 5] = 1.0 / G13
+    D = np.linalg.inv(S)
+    assert np.all(np.linalg.eigvalsh(D) > 0), "正交各向异性柔度矩阵非正定"
+    return D
+
+
+def ortho_D2d_local(mat=CFC_MAT):
+    """连续纤维局部 2D 平面应力弹性矩阵 Q_local (3×3: 11, 22, 12)。"""
+    E1, E2, G12, nu12 = mat["E1"], mat["E2"], mat["G12"], mat["nu12"]
+    nu21 = nu12 * (E2 / E1)
+    den = 1.0 - nu12 * nu21
+    return np.array([
+        [E1 / den, nu12 * E2 / den, 0.0],
+        [nu12 * E2 / den, E2 / den, 0.0],
+        [0.0, 0.0, G12],
+    ], dtype=np.float64)

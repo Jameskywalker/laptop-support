@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FibreSeek 连续碳纤维（X-CCF）笔记本支架</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+:root {
+  --bg: #0f1419; --panel: #161d24; --panel2: #1c252e; --fg: #e6edf3; --muted: #8b98a5; --line: #2b3743;
+  --accent: #f59e0b; --cyan: #22d3ee; --good: #113a2c; --good-fg: #6ee7b7; --bad: #3e201a; --bad-fg: #fca5a5;
+  --sans: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 14px; line-height: 1.55; padding: 24px 18px 56px; }
+.wrap { max-width: 1280px; margin: 0 auto; display: grid; gap: 24px; }
+header { display: grid; gap: 8px; }
+.eyebrow { font-family: var(--mono); font-size: 0.75rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--cyan); }
+h1 { margin: 0; font-size: 1.65rem; font-weight: 700; }
+h2 { margin: 0 0 10px; font-size: 1.1rem; font-weight: 600; }
+.lead { margin: 0; color: var(--muted); max-width: 920px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.card .k { font-size: 0.78rem; color: var(--muted); }
+.card .v { font-family: var(--mono); font-size: 1.35rem; font-weight: 600; margin-top: 2px; }
+.card .s { font-size: 0.78rem; color: var(--cyan); margin-top: 2px; }
+.main-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+@media (max-width: 980px) { .main-grid { grid-template-columns: 1fr; } }
+.viewer { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.viewer canvas { display: block; width: 100%; height: 500px; touch-action: none; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 12px 14px; border-top: 1px solid var(--line); background: var(--panel2); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { font: inherit; font-size: 0.82rem; border: 1px solid var(--line); background: transparent; color: var(--fg); border-radius: 999px; padding: 4px 12px; cursor: pointer; }
+.chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: rgba(245, 158, 11, 0.1); font-weight: 600; }
+.chk { display: flex; align-items: center; gap: 5px; font-size: 0.82rem; color: var(--muted); cursor: pointer; }
+.chk input { accent-color: var(--cyan); }
+.slider { display: flex; align-items: center; gap: 8px; font-size: 0.82rem; color: var(--muted); flex: 1 1 180px; }
+.slider input { flex: 1; accent-color: var(--accent); }
+.slider output { font-family: var(--mono); min-width: 4.5em; text-align: right; color: var(--fg); }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 14px; font-size: 0.78rem; color: var(--muted); border-top: 1px solid var(--line); }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.panel-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 16px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+th, td { padding: 6px 8px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; white-space: normal; }
+thead th { color: var(--muted); font-size: 0.76rem; font-weight: 600; }
+td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+td.good { background: var(--good); color: var(--good-fg); }
+td.bad { background: var(--bad); color: var(--bad-fg); }
+.scroll-box { max-height: 410px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.recipe-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.recipe-item { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 0.82rem; }
+.recipe-item code { font-family: var(--mono); color: var(--cyan); }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">FibreSeek 3 · CFC 连续碳纤维共挤 (X-CCF + PETG) · desk40</div>
+    <h1>连续碳纤维笔记本支架全套优化预览</h1>
+    <p class="lead">采用 2.5D 平直/等高台阶夹芯（Sandwich）架构与闭环连续碳纤维（X-CCF，E₁=65 GPa 设计保守值）绕孔走线，接口沿用「刚性插指 + 纯塑弹性 U 形卡子」锁止。全部模型与载荷经逐体素 3D 正交各向异性有限元、线性屈曲及非线性单向接触复核。</p>
+  </header>
+
+  <div class="cards" id="kpi-cards"></div>
+
+  <div class="main-grid">
+    <div class="viewer">
+      <canvas id="cv"></canvas>
+      <div class="controls">
+        <div class="chips" id="view-chips"></div>
+        <label class="chk"><input type="checkbox" id="chk-fiber" checked>连续纤维走线</label>
+        <label class="chk"><input type="checkbox" id="chk-xray" checked>半透明基体</label>
+        <label class="chk"><input type="checkbox" id="chk-explode">爆炸视图</label>
+        <label class="slider">Z 剖切<input type="range" id="rng-z" min="0" max="165" step="0.5" value="165"><output id="out-z">不切</output></label>
+      </div>
+      <div class="legend">
+        <span><i class="dot" style="background:#f59e0b"></i>底层 CFC 连续碳纤闭环</span>
+        <span><i class="dot" style="background:#22d3ee"></i>顶层/台阶 CFC 连续碳纤闭环</span>
+        <span><i class="dot" style="background:#4b5563"></i>PETG 基体 / 实心夹头</span>
+        <span><i class="dot" style="background:#10b981"></i>纯塑弹性 U 形卡子 (0% 纤维)</span>
+      </div>
+    </div>
+
+    <div class="panel-box">
+      <div>
+        <h2>PETG 正式版 vs FibreSeek 连续碳纤版对比</h2>
+        <div style="overflow-x:auto"><table id="cmp-table"></table></div>
+      </div>
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <h2 style="margin:0">分件各工况 3D 正交各向异性复核</h2>
+          <div class="tabs" id="case-tabs"></div>
+        </div>
+        <div class="scroll-box"><table id="case-table"></table></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel-box">
+    <h2>FibreSeek Aura 切片铺层配方与 300×300 mm 热床排盘</h2>
+    <div class="recipe-grid" id="recipe-grid"></div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+const DATA = /*__DATA__*/null;
+
+function creaseNormals(g, deg = 35) {
+  const pos = g.attributes.position.array, idx = g.index.array, nTri = idx.length / 3;
+  const pOut = new Float32Array(idx.length * 3), nOut = new Float32Array(idx.length * 3);
+  const fn = new Float32Array(nTri * 3), vMap = new Map();
+  for (let t = 0; t < nTri; t++) {
+    const a = idx[3 * t], b = idx[3 * t + 1], c = idx[3 * t + 2];
+    const ax = pos[3 * a], ay = pos[3 * a + 1], az = pos[3 * a + 2];
+    const ux = pos[3 * b] - ax, uy = pos[3 * b + 1] - ay, uz = pos[3 * b + 2] - az;
+    const vx = pos[3 * c] - ax, vy = pos[3 * c + 1] - ay, vz = pos[3 * c + 2] - az;
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    fn[3 * t] = nx / l; fn[3 * t + 1] = ny / l; fn[3 * t + 2] = nz / l;
+    for (let k = 0; k < 3; k++) {
+      const vi = idx[3 * t + k];
+      const key = `${Math.round(pos[3 * vi] * 50)},${Math.round(pos[3 * vi + 1] * 50)},${Math.round(pos[3 * vi + 2] * 50)}`;
+      let arr = vMap.get(key); if (!arr) { arr = []; vMap.set(key, arr); }
+      arr.push(t);
+    }
+  }
+  const cosT = Math.cos(deg * Math.PI / 180);
+  for (let t = 0; t < nTri; t++) {
+    const nx0 = fn[3 * t], ny0 = fn[3 * t + 1], nz0 = fn[3 * t + 2];
+    for (let k = 0; k < 3; k++) {
+      const vi = idx[3 * t + k], o = 3 * (3 * t + k);
+      pOut[o] = pos[3 * vi]; pOut[o + 1] = pos[3 * vi + 1]; pOut[o + 2] = pos[3 * vi + 2];
+      const key = `${Math.round(pOut[o] * 50)},${Math.round(pOut[o + 1] * 50)},${Math.round(pOut[o + 2] * 50)}`;
+      let sx = 0, sy = 0, sz = 0;
+      for (const t2 of vMap.get(key)) {
+        const x2 = fn[3 * t2], y2 = fn[3 * t2 + 1], z2 = fn[3 * t2 + 2];
+        if (nx0 * x2 + ny0 * y2 + nz0 * z2 >= cosT) { sx += x2; sy += y2; sz += z2; }
+      }
+      const l = Math.hypot(sx, sy, sz) || 1;
+      nOut[o] = sx / l; nOut[o + 1] = sy / l; nOut[o + 2] = sz / l;
+    }
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute("position", new THREE.BufferAttribute(pOut, 3));
+  out.setAttribute("normal", new THREE.BufferAttribute(nOut, 3));
+  return out;
+}
+
+function decodeMesh(m) {
+  const raw = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+  const q = new Uint16Array(raw(m.pos)), idx = m.u32 ? new Uint32Array(raw(m.idx)) : new Uint16Array(raw(m.idx));
+  const p = new Float32Array(q.length);
+  for (let i = 0; i < q.length; i++) { const a = i % 3; p[i] = m.min[a] + q[i] / 65535 * m.size[a]; }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(p, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return creaseNormals(g, 35);
+}
+
+function decodeLines(f, color, plane) {
+  if (!f || !f.count) return null;
+  const raw = Uint8Array.from(atob(f.data), c => c.charCodeAt(0)).buffer;
+  const arr = new Float32Array(raw);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(arr, 3));
+  return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, clippingPlanes: [plane] }));
+}
+
+function init() {
+  const rec = DATA.recipe, ver = DATA.verify, petg = DATA.petg;
+  // KPI cards
+  const cards = [
+    { k: "结构四件总重 (减重率)", v: `${rec.totals.structural_4parts_g} g`, s: `PETG ${rec.totals.petg_baseline_4parts_g} g · 减重 ${rec.totals.mass_reduction_pct}%` },
+    { k: "整套含 6 个纯塑卡子", v: `${rec.totals.complete_stand_g} g`, s: `X-CCF 总用丝 ${rec.totals.total_xccf_m} m` },
+    { k: "支撑厚度 & 150 N 屈曲", v: `${rec.parts.support.T_mm} mm · λ=${ver.support.buckling["前部误用150N"]} / ${ver.support.buckling["后部误用150N"]}`, s: `PETG 15 mm · 加权柔度比 ${ver.support.weighted_vs_petg2d}` },
+    { k: "面板 / 横梁加权柔度比", v: `${ver.panel.weighted} / ${ver.beam.weighted}`, s: `PETG CAD 版 ${petg.panel.weighted} / ${petg.beam.weighted}` },
+  ];
+  document.getElementById("kpi-cards").innerHTML = cards.map(c =>
+    `<div class="card"><div class="k">${c.k}</div><div class="v">${c.v}</div><div class="s">${c.s}</div></div>`
+  ).join("");
+
+  // Comparison table
+  const rows = [
+    ["支撑 (×2)", `${petg.support.T_mm} mm · ${petg.support.mass_g} g/片`, `${rec.parts.support.T_mm} mm · ${rec.parts.support.fiber.total_mass_g} g/片`, ver.support.weighted_vs_petg2d, petg.support.weighted],
+    ["面板 (×1)", `${petg.panel.H_mm} mm · ${petg.panel.mass_g} g`, `跨中 ${rec.parts.panel.H_mid_mm} mm · ${rec.parts.panel.fiber.total_mass_g} g`, ver.panel.weighted, petg.panel.weighted],
+    ["后横梁 (×1)", `${petg.beam.H_mm} mm · ${petg.beam.mass_g} g`, `跨中 ${rec.parts.beam.H_mid_mm} mm · ${rec.parts.beam.fiber.total_mass_g} g`, ver.beam.weighted, petg.beam.weighted],
+    ["U 形卡子 (×6)", "纯 PETG · 11.5 g", `纯 PETG · ${rec.parts.clip.total_g} g`, "弹性不变", "弹性基准"],
+  ];
+  document.getElementById("cmp-table").innerHTML =
+    `<thead><tr><th>零件</th><th>PETG 正式版</th><th>连续碳纤版</th><th>CF 柔度比</th><th>PETG 柔度比</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td>${r[0]}</td><td class="num">${r[1]}</td><td class="num">${r[2]}</td><td class="num good">${r[3]}</td><td class="num">${r[4]}</td></tr>`).join("") +
+    `</tbody>`;
+
+  // Per-case tabs & table
+  let curCaseTab = "support";
+  const ctabs = document.getElementById("case-tabs");
+  const ctbl = document.getElementById("case-table");
+  function renderCases() {
+    if (curCaseTab === "support") {
+      const s = ver.support;
+      ctbl.innerHTML = `<thead><tr><th>工况</th><th>CF/PETG2D</th><th>CF/PETG3D</th><th>σ₁(99.9%) MPa</th><th>Tsai-Wu</th></tr></thead><tbody>` +
+        s.names.map((nm, i) => {
+          const st = s.stresses[i];
+          const cls = s.rel_vs_petg3d[i] <= 1.05 ? "good" : "";
+          return `<tr><td>${nm}</td><td class="num">${s.rel_vs_petg2d[i].toFixed(3)}</td><td class="num ${cls}">${s.rel_vs_petg3d[i].toFixed(3)}</td><td class="num">${st.sig1_abs_999.toFixed(1)}</td><td class="num">${st.tsai_wu_999.toFixed(4)}</td></tr>`;
+        }).join("") + `</tbody>`;
+    } else {
+      const p = ver[curCaseTab];
+      ctbl.innerHTML = `<thead><tr><th>工况</th><th>CF/基准</th><th>CF/PETG CAD</th><th>σ₁(99.9%) MPa</th><th>Tsai-Wu</th></tr></thead><tbody>` +
+        p.cases.map(r => {
+          const cls = r.ratio_vs_petg_cad <= 1.0 ? "good" : "bad";
+          return `<tr><td>${r["工况"].replace("右支撑", "")}</td><td class="num">${r.ratio_vs_ref.toFixed(3)}</td><td class="num ${cls}">${r.ratio_vs_petg_cad.toFixed(3)}</td><td class="num">${r.sig1_abs_999.toFixed(1)}</td><td class="num">${r.tsai_wu_999.toFixed(4)}</td></tr>`;
+        }).join("") + `</tbody>`;
+    }
+    ctabs.querySelectorAll(".chip").forEach(b => b.setAttribute("aria-pressed", b.dataset.k === curCaseTab ? "true" : "false"));
+  }
+  [["support", "支撑 17 工况"], ["panel", "面板 11 工况"], ["beam", "后横梁 11 工况"]].forEach(([k, lbl]) => {
+    const b = document.createElement("button"); b.className = "chip"; b.type = "button"; b.textContent = lbl; b.dataset.k = k;
+    b.onclick = () => { curCaseTab = k; renderCases(); };
+    ctabs.appendChild(b);
+  });
+  renderCases();
+
+  // Aura recipe cards
+  const rp = rec.parts;
+  document.getElementById("recipe-grid").innerHTML = [
+    `<div class="recipe-item"><b>打印工艺参数</b><br>设备：<code>${rec.printer}</code> (300×300×245 mm)<br>FFF 喷嘴 <code>${rec.fff_nozzle_mm} mm</code> (微层 ${rec.fff_layer_height_mm} mm, 线宽 ${rec.fff_line_width_mm} mm)<br>CFC 喷嘴 <code>${rec.cfc_nozzle_mm} mm</code> (宏观层 ${rec.cfc_macro_layer_height_mm} mm, 线宽 ${rec.cfc_line_width_mm} mm, ${rec.n_cfc_perimeters} 圈闭环)</div>`,
+    `<div class="recipe-item"><b>支撑 ×2 (9.60 mm / 30 宏观层)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.support.cfc_z_bands)}</code><br>单片重 <code>${rp.support.fiber.total_mass_g} g</code> · X-CCF <code>${rp.support.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.support_cf_left.overhang_mm2} mm²</code></div>`,
+    `<div class="recipe-item"><b>面板 ×1 (跨中 ${rp.panel.H_mid_mm} mm / 端头 16 mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.panel.cfc_z_bands)}</code><br>重 <code>${rp.panel.fiber.total_mass_g} g</code> · X-CCF <code>${rp.panel.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.panel_cf.overhang_mm2} mm²</code></div>`,
+    `<div class="recipe-item"><b>后横梁 ×1 (跨中 ${rp.beam.H_mid_mm} mm / 端头 16 mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.beam.cfc_z_bands)}</code><br>重 <code>${rp.beam.fiber.total_mass_g} g</code> · X-CCF <code>${rp.beam.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.beam_cf.overhang_mm2} mm²</code></div>`,
+  ].join("");
+
+  // Three.js Viewer
+  const canvas = document.getElementById("cv");
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+  renderer.localClippingEnabled = true;
+  const scene = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(32, 1.5, 1, 5000);
+  cam.up.set(0, 0, 1);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x22303c, 0.9));
+  const dl = new THREE.DirectionalLight(0xffffff, 0.75);
+  dl.position.set(-220, -280, 420);
+  scene.add(dl);
+  const clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 165);
+
+  const geos = {};
+  for (const k of ["support", "panel", "beam", "clip"]) geos[k] = decodeMesh(DATA.meshes[k]);
+
+  const matStructSolid = new THREE.MeshStandardMaterial({ color: 0x3b444f, roughness: 0.55, metalness: 0.1, clippingPlanes: [clipPlane] });
+  const matStructXray = new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.55, transparent: true, opacity: 0.34, depthWrite: false, clippingPlanes: [clipPlane] });
+  const matClip = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.5, clippingPlanes: [clipPlane] });
+
+  function makePartGroup(key, role) {
+    const grp = new THREE.Group();
+    const m = new THREE.Mesh(geos[key], role === "clip" ? matClip : matStructXray);
+    grp.add(m);
+    grp.userData.mesh = m;
+    grp.userData.role = role;
+    const f = DATA.fibers[key];
+    const lb = decodeLines(f.bot, 0xf59e0b, clipPlane);
+    const lt = decodeLines(f.top, 0x22d3ee, clipPlane);
+    const fGrp = new THREE.Group();
+    if (lb) fGrp.add(lb);
+    if (lt) fGrp.add(lt);
+    grp.add(fGrp);
+    grp.userData.fGrp = fGrp;
+    return grp;
+  }
+
+  const views = {};
+  // Assembly group
+  const asmGrp = new THREE.Group();
+  const asmItems = [];
+  for (const it of DATA.assembly) {
+    const pg = makePartGroup(it.mesh, it.role);
+    const M = new THREE.Matrix4().fromArray(it.mat);
+    pg.applyMatrix4(M);
+    pg.userData.basePos = pg.position.clone();
+    pg.userData.explode = new THREE.Vector3(...it.explode);
+    asmGrp.add(pg);
+    asmItems.push(pg);
+  }
+  scene.add(asmGrp);
+  views.assembly = asmGrp;
+
+  for (const k of ["support", "panel", "beam", "clip"]) {
+    const g = makePartGroup(k, k === "clip" ? "clip" : "struct");
+    g.visible = false;
+    scene.add(g);
+    views[k] = g;
+  }
+
+  const ctl = new THREE.OrbitControls(cam, canvas);
+  ctl.enableDamping = true;
+  let activeView = "assembly";
+
+  function fitCamera(grp) {
+    const bb = new THREE.Box3().setFromObject(grp);
+    const c = bb.getCenter(new THREE.Vector3());
+    const sp = bb.getSize(new THREE.Vector3()).length();
+    cam.position.set(c.x - sp * 0.65, c.y - sp * 0.95, c.z + sp * 0.58);
+    ctl.target.copy(c);
+    ctl.update();
+    const zMax = Math.ceil(bb.max.z + 5);
+    const rng = document.getElementById("rng-z");
+    rng.max = zMax;
+    rng.value = zMax;
+    clipPlane.constant = zMax + 10;
+    document.getElementById("out-z").textContent = "不切";
+  }
+
+  function syncStyle() {
+    const showF = document.getElementById("chk-fiber").checked;
+    const xray = document.getElementById("chk-xray").checked;
+    const exp = document.getElementById("chk-explode").checked;
+    for (const k in views) {
+      views[k].visible = k === activeView;
+    }
+    scene.traverse(obj => {
+      if (obj.userData.fGrp) obj.userData.fGrp.visible = showF;
+      if (obj.userData.mesh && obj.userData.role === "struct") {
+        obj.userData.mesh.material = xray ? matStructXray : matStructSolid;
+      }
+    });
+    for (const pg of asmItems) {
+      pg.position.copy(pg.userData.basePos);
+      if (exp && activeView === "assembly") pg.position.add(pg.userData.explode);
+    }
+    vChips.querySelectorAll(".chip").forEach(b => b.setAttribute("aria-pressed", b.dataset.k === activeView ? "true" : "false"));
+  }
+
+  const vChips = document.getElementById("view-chips");
+  [["assembly", "完整装配体"], ["support", "左支撑"], ["panel", "面板"], ["beam", "后横梁"], ["clip", "U形卡子"]].forEach(([k, lbl]) => {
+    const b = document.createElement("button"); b.className = "chip"; b.type = "button"; b.textContent = lbl; b.dataset.k = k;
+    b.onclick = () => { activeView = k; syncStyle(); fitCamera(views[k]); };
+    vChips.appendChild(b);
+  });
+
+  document.getElementById("chk-fiber").onchange = syncStyle;
+  document.getElementById("chk-xray").onchange = syncStyle;
+  document.getElementById("chk-explode").onchange = syncStyle;
+  document.getElementById("rng-z").oninput = e => {
+    const v = +e.target.value, mx = +e.target.max;
+    clipPlane.constant = v >= mx - 0.1 ? mx + 10 : v;
+    document.getElementById("out-z").textContent = v >= mx - 0.1 ? "不切" : v.toFixed(1) + " mm";
+  };
+
+  syncStyle();
+  fitCamera(views.assembly);
+  function resize() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    renderer.setSize(w, h, false);
+    cam.aspect = w / h;
+    cam.updateProjectionMatrix();
+  }
+  new ResizeObserver(resize).observe(canvas);
+  resize();
+  (function loop() { ctl.update(); renderer.render(scene, cam); requestAnimationFrame(loop); })();
+}
+if (DATA && window.THREE) init();
+</script>
+</html>
