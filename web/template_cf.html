@@ -52,6 +52,10 @@ td.bad { background: var(--bad); color: var(--bad-fg); }
 .recipe-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
 .recipe-item { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 0.82rem; }
 .recipe-item code { font-family: var(--mono); color: var(--cyan); }
+.topopt-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.topopt-card { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 0.82rem; }
+.topopt-card img { width: 100%; border-radius: 6px; background: #fff; display: block; margin-top: 8px; }
+.note { font-size: 0.80rem; color: var(--muted); }
 </style>
 
 <div class="wrap">
@@ -99,6 +103,14 @@ td.bad { background: var(--bad); color: var(--bad-fg); }
   <div class="panel-box">
     <h2>FibreSeek Aura 切片铺层配方与 300×300 mm 热床排盘</h2>
     <div class="recipe-grid" id="recipe-grid"></div>
+  </div>
+
+  <div class="panel-box" id="topopt-box" style="display:none">
+    <div>
+      <h2 style="margin-bottom:4px">最新二维各向异性拓扑与纤维主导方向（已对齐中段断开 / 头尾加载与对称接触）</h2>
+      <div class="note">注：上方 3D 模型与 3D 正交有限元复核表对应已验证的第 3 轮 CAD（verify_cf.json）；下方为最新修复后的二维拓扑结果（cf_topopt.py），供下一轮云端 GPU 三维重构与复核参考。</div>
+    </div>
+    <div class="topopt-grid" id="topopt-grid"></div>
   </div>
 </div>
 
@@ -231,6 +243,22 @@ function init() {
     `<div class="recipe-item"><b>面板 ×1 (跨中 ${rp.panel.H_mid_mm} mm / 端头 16 mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.panel.cfc_z_bands)}</code><br>重 <code>${rp.panel.fiber.total_mass_g} g</code> · X-CCF <code>${rp.panel.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.panel_cf.overhang_mm2} mm²</code></div>`,
     `<div class="recipe-item"><b>后横梁 ×1 (跨中 ${rp.beam.H_mid_mm} mm / 端头 16 mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.beam.cfc_z_bands)}</code><br>重 <code>${rp.beam.fiber.total_mass_g} g</code> · X-CCF <code>${rp.beam.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.beam_cf.overhang_mm2} mm²</code></div>`,
   ].join("");
+
+  const topopt = DATA.topopt || {};
+  const topoptKeys = ["support", "panel", "beam"].filter(k => topopt[k]);
+  if (topoptKeys.length) {
+    const namesZh = { support: "支撑 (2D)", panel: "面板 (2D)", beam: "后横梁 (2D)" };
+    document.getElementById("topopt-box").style.display = "grid";
+    document.getElementById("topopt-grid").innerHTML = topoptKeys.map(k => {
+      const t = topopt[k];
+      const meta = [
+        t.area_mm2 != null ? `面积 <code>${t.area_mm2} mm²</code>` : "",
+        t.est_mass_g != null ? `估算 <code>${t.est_mass_g} g</code>` : "",
+      ].filter(Boolean).join(" · ");
+      const img = t.img ? `<img src="${t.img}" alt="${namesZh[k]}">` : "";
+      return `<div class="topopt-card"><div><b>${namesZh[k]}</b>${meta ? " · " + meta : ""}</div>${img}</div>`;
+    }).join("");
+  }
 
   // Three.js Viewer
   const canvas = document.getElementById("cv");

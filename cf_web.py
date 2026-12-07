@@ -32,6 +32,13 @@ def b64(a):
     return base64.b64encode(np.ascontiguousarray(a).tobytes()).decode()
 
 
+def _png_data_uri(path):
+    if not os.path.exists(path):
+        return ""
+    with open(path, "rb") as f:
+        return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+
+
 def pack_stl(fn, tol=0.05):
     m = trimesh.load(fn)
     man = m3d.Manifold(m3d.Mesh(vert_properties=np.asarray(m.vertices, np.float32),
@@ -182,12 +189,22 @@ def main():
     petg_pan = json.load(open(f"{P.OUT_DIR}/link3d_panel/report.json"))
     petg_bm = json.load(open(f"{P.OUT_DIR}/link3d_beam/report.json"))
 
+    topopt_dir = f"{P.OUT_DIR}/cf/topopt"
+    topopt_summary_path = f"{topopt_dir}/summary.json"
+    topopt_summary = json.load(open(topopt_summary_path)) if os.path.exists(topopt_summary_path) else {}
+    topopt = {}
+    for k in ("support", "panel", "beam"):
+        img = _png_data_uri(f"{topopt_dir}/{k}_cf.png")
+        if img or k in topopt_summary:
+            topopt[k] = dict(img=img, **(topopt_summary.get(k, {})))
+
     data = dict(
         meshes=meshes,
         fibers=fibers,
         assembly=_asm_matrices(),
         recipe=recipe,
         verify=verify,
+        topopt=topopt,
         petg=dict(
             support=dict(
                 mass_g=round(petg_sup["petg_g"], 1),
