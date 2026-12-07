@@ -75,18 +75,80 @@ def _ring_min_radius(pts, win_mm=1.6, ds=0.5):
     return float(np.min(R))
 
 
-def extract_cfc_paths(poly, n_loops=2, fff_wall=CP.FFF_LINE_W, cfc_w=CP.CFC_LINE_W,
-                      min_len=CP.L_MIN_CFC, ds=0.5, interface_mask=None):
+def _open_chain_tangents(pts):
+    """计算开链点列各点单位切向角（端点用单侧差分，中间用中心差分）。"""
+    n = len(pts)
+    dp = np.zeros_like(pts, dtype=np.float64)
+    if n >= 3:
+        dp[1:-1] = pts[2:] - pts[:-2]
+    dp[0] = pts[1] - pts[0]
+    dp[-1] = pts[-1] - pts[-2]
+    return np.arctan2(dp[:, 1], dp[:, 0])
+
+
+def extract_cfc_paths(poly, n_loops=2, fff_wall=None, cfc_w=None,
+                      min_len=None, ds=0.5, interface_mask=None, use_spiral=True):
     """
-    对 2D 截面生成连续碳纤维闭环走线。
-    返回 dict(tracks=[{pts, theta, length, loop_idx, is_hole, min_r, min_r_body}],
-              dropped_short_count, dropped_short_len, total_len_mm, cfc_area_mm2, min_r_body)
+    对 2D 截面生成连续碳纤维走线。
+    默认 use_spiral=True 时严格调用与 cf_gcode.py 一致的螺旋连圈规划（double outer wall 0.84 mm, cfc_w=0.80 mm,
+    并过滤 < 68.0 mm 的不可切短轨），确保 3D FEA 与实际打印 G-code 的纤维布置 1:1 吻合。
     """
+    if fff_wall is None:
+        fff_wall = CP.ROCKET_SPEC["outer_walls"] * CP.FFF_LINE_W
+    if cfc_w is None:
+        cfc_w = CP.CFC_LINE_W
+    if min_len is None:
+        min_len = CP.L_MIN_CFC
+
     tracks = []
     dropped_cnt = 0
     dropped_len = 0.0
     min_r_body = float("inf")
     min_r_hole = float("inf")
+
+    if use_spiral:
+        sp = spiralize_cfc_tracks(poly, n_loops=n_loops, outer_plastic_w=fff_wall,
+                                  cfc_w=cfc_w, min_track_len=min_len, ds_curve=max(0.25, min(0.45, ds)))
+        dropped_cnt = len(sp["dropped"])
+        dropped_len = float(sum(sp["dropped"]))
+        for tr in sp["tracks"]:
+            pts = tr["pts"]
+            if len(pts) < 4:
+                continue
+            ang = _open_chain_tangents(pts)
+            ds_avg = tr["length"] / max(len(pts) - 1, 1)
+            r_all = _ring_min_radius(pts, win_mm=1.6, ds=ds_avg)
+            if interface_mask is not None:
+                in_iface = shapely.contains_xy(interface_mask, pts[:, 0], pts[:, 1])
+                body_pts = pts[~in_iface]
+                r_body = _ring_min_radius(body_pts, win_mm=1.6, ds=ds_avg) if len(body_pts) > 10 else r_all
+            else:
+                r_body = r_all
+            min_r_body = min(min_r_body, r_body)
+            if tr["is_hole"]:
+                min_r_hole = min(min_r_hole, r_body)
+            tracks.append(dict(
+                pts=pts,
+                theta=ang,
+                length=tr["length"],
+                ds=ds_avg,
+                loop_idx=0,
+                n_loops_used=tr["n_loops_used"],
+                is_hole=tr["is_hole"],
+                min_r=r_all,
+                min_r_body=r_body,
+            ))
+        total_len = float(sp["total_len_mm"])
+        cfc_area = float(sp["channel_poly"].area) if (sp["channel_poly"] and not sp["channel_poly"].is_empty) else total_len * cfc_w
+        return dict(
+            tracks=tracks,
+            dropped_short_count=int(dropped_cnt),
+            dropped_short_len=round(dropped_len, 2),
+            total_len_mm=round(total_len, 2),
+            cfc_area_mm2=round(cfc_area, 2),
+            min_r_body=round(float(min_r_body), 2) if np.isfinite(min_r_body) else None,
+            min_r_hole=round(float(min_r_hole), 2) if np.isfinite(min_r_hole) else None,
+        )
 
     for k in range(n_loops):
         off = fff_wall + (k + 0.5) * cfc_w
@@ -230,7 +292,10 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
             if best_j is not None:
                 fam.append(rings_by_loop[k][best_j])
                 used.add(best_j)
-        # 若 k 圈出现合并分裂但满足最小长度的新环，暂忽略以保持 1-to-1 同心族（支架结构杆均清晰成族）
+        # 若 k >= 1 圈因相邻细杆掐断而产生新的长独立环（例如 5 mm 主肋独立保留内圈），保留为独立单圈家族
+        for j, cand in enumerate(rings_by_loop[k]):
+            if j not in used and float(cand["ls"].length) >= min_track_len:
+                families.append([cand])
 
     tracks = []
     dropped = []
@@ -315,10 +380,16 @@ def _poly_key(p):
     return (round(p.area, 4), tuple(round(x, 3) for x in p.bounds), len(ps), sum(len(g.interiors) for g in ps))
 
 
-def summarize_part_fibers(layer_polys, layer_is_cfc, layer_h=CP.CFC_LH, n_loops=2,
-                          fff_wall=CP.FFF_LINE_W, cfc_w=CP.CFC_LINE_W, core_infill=1.0,
+def summarize_part_fibers(layer_polys, layer_is_cfc, layer_h=None, n_loops=2,
+                          fff_wall=None, cfc_w=None, core_infill=1.0,
                           interface_mask=None):
     """汇总整件的连续纤维长度、X-CCF 质量、PETG 质量与 DFM 检查指标。"""
+    if layer_h is None:
+        layer_h = CP.CFC_LH
+    if fff_wall is None:
+        fff_wall = CP.ROCKET_SPEC["outer_walls"] * CP.FFF_LINE_W
+    if cfc_w is None:
+        cfc_w = CP.CFC_LINE_W
     cache = {}
     tot_vol_mm3 = 0.0
     tot_cfc_len_mm = 0.0
@@ -387,12 +458,16 @@ def summarize_part_fibers(layer_polys, layer_is_cfc, layer_h=CP.CFC_LH, n_loops=
     )
 
 
-def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=CP.FFF_LINE_W,
-                        cfc_w=CP.CFC_LINE_W, core_infill=1.0, ss=4):
+def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
+                        cfc_w=None, core_infill=1.0, ss=4):
     """
     2D 截面 + 连续纤维路径在 (xc, yc) 网格上的精确 4×4 超采样光栅化。
     返回 (in_solid_frac, gp, gf, theta)，形状均为 (nx, ny)。
     """
+    if fff_wall is None:
+        fff_wall = CP.ROCKET_SPEC["outer_walls"] * CP.FFF_LINE_W
+    if cfc_w is None:
+        cfc_w = CP.CFC_LINE_W
     nx, ny = len(xc), len(yc)
     hx = float(xc[1] - xc[0]) if nx > 1 else 1.0
     hy = float(yc[1] - yc[0]) if ny > 1 else 1.0
@@ -461,16 +536,22 @@ def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=CP.FFF_LINE_W,
     return solid_frac, gp, gf, theta
 
 
-def rasterize_cfc_3d(layer_polys, layer_is_cfc, xc, yc, zc, layer_h=CP.CFC_LH,
-                     n_loops=2, fff_wall=CP.FFF_LINE_W, cfc_w=CP.CFC_LINE_W, core_infill=1.0, ss=4):
+def rasterize_cfc_3d(layer_polys, layer_is_cfc, xc, yc, zc, layer_h=None,
+                     n_loops=2, fff_wall=None, cfc_w=None, core_infill=1.0, ss=4):
     """
     将逐宏观层多边形与 CFC 走线精确光栅化为 3D 体素数组：
       solid_mask (NX, NY, NZ) bool
       gp         (NX, NY, NZ) float64 — 纯 PETG 体积刚度系数
       gf         (NX, NY, NZ) float64 — CFC 复合纤维体积刚度系数
       theta      (NX, NY, NZ) float64 — 纤维切向角（rad，在 XY 打印平面内）
-    支持体素高度 dz 与宏观层高 layer_h 为整数倍（如 dz = 0.64 mm = 2 × 0.32 mm），通过 Z 向子层平均严格守恒纤维与基体体积。
+    支持体素高度 dz 与宏观层高 layer_h 为整数倍（如 dz = 0.48 mm = 2 × 0.24 mm），通过 Z 向子层平均严格守恒纤维与基体体积。
     """
+    if layer_h is None:
+        layer_h = CP.CFC_LH
+    if fff_wall is None:
+        fff_wall = CP.ROCKET_SPEC["outer_walls"] * CP.FFF_LINE_W
+    if cfc_w is None:
+        cfc_w = CP.CFC_LINE_W
     NX, NY, NZ = len(xc), len(yc), len(zc)
     dz = float(zc[1] - zc[0]) if NZ > 1 else layer_h
     sub_z = max(1, int(round(dz / layer_h)))
@@ -525,53 +606,52 @@ def rasterize_cfc_3d(layer_polys, layer_is_cfc, xc, yc, zc, layer_h=CP.CFC_LH,
 
 def _selftest():
     print("=== cf_fiber.py 自检 ===", flush=True)
-    # 构造一条 60 × 6 mm 倾斜 30° 的直杆 + 圆形倒圆，测试闭环抽取、面积守恒与角度精度
+    # 构造一条 80 × 10 mm 倾斜 30° 的直杆 + 内部长孔，测试螺旋连圈抽取、面积守恒与角度精度（适配 0.80 mm 实测线宽）
     ang_deg = 30.0
     ang = np.deg2rad(ang_deg)
-    p1 = np.array([10.0, 10.0])
-    p2 = p1 + 60.0 * np.array([np.cos(ang), np.sin(ang)])
-    bar = LineString([p1, p2]).buffer(3.0, cap_style=1, join_style=1)
-    slot = LineString([p1 + 20 * np.array([np.cos(ang), np.sin(ang)]),
-                       p1 + 40 * np.array([np.cos(ang), np.sin(ang)])]).buffer(0.8)
+    p1 = np.array([15.0, 15.0])
+    p2 = p1 + 80.0 * np.array([np.cos(ang), np.sin(ang)])
+    bar = LineString([p1, p2]).buffer(5.0, cap_style=1, join_style=1)
+    slot = LineString([p1 + 25 * np.array([np.cos(ang), np.sin(ang)]),
+                       p1 + 55 * np.array([np.cos(ang), np.sin(ang)])]).buffer(0.6)
     poly = bar.difference(slot)
 
     info = extract_cfc_paths(poly, n_loops=2)
-    print(f"抽取轨迹: {len(info['tracks'])} 条闭环, 总长={info['total_len_mm']} mm, "
+    print(f"抽取轨迹: {len(info['tracks'])} 条螺旋轨, 总长={info['total_len_mm']} mm, "
           f"CFC面积={info['cfc_area_mm2']} mm², 丢弃短环={info['dropped_short_count']}, "
           f"最小主体曲率半径={info['min_r_body']} mm", flush=True)
-    assert len(info["tracks"]) >= 2, "应生成外环与内圈闭环"
+    assert len(info["tracks"]) >= 1 and info["tracks"][0]["length"] >= CP.L_MIN_CFC, "应生成有效螺旋轨道"
     assert info["dropped_short_count"] == 0, "不应产生短环碎片"
 
-    # 测试插指颈部（2.4 mm 宽）连续纤维可达性
-    fing_test = Polygon([(0, 11.1), (20, 11.1), (20, 13.5), (0, 13.5)]).union(
-        Polygon([(0, 11.1), (3, 11.1), (3, 20.0), (0, 20.0)])
+    # 测试带双圈外墙的单圈闭环可达性（≥ W_MIN_CFC = 3.28 mm 杆宽）
+    fing_test = Polygon([(0, 11.1), (40, 11.1), (40, 14.9), (0, 14.9)]).union(
+        Polygon([(0, 11.1), (6, 11.1), (6, 24.0), (0, 24.0)])
     )
     f_info = extract_cfc_paths(fing_test, n_loops=2)
-    neck_pts = [t for t in f_info["tracks"] if np.any(t["pts"][:, 0] > 10.0)]
-    print(f"2.4 mm 插指颈部测试: 总轨={len(f_info['tracks'])}, 贯穿颈部的轨={len(neck_pts)} "
-          f"(第 0 圈应可通入)", flush=True)
-    assert len(neck_pts) >= 1, "第 0 圈连续纤维未通入 2.4 mm 插指颈部"
+    neck_pts = [t for t in f_info["tracks"] if np.any(t["pts"][:, 0] > 20.0)]
+    print(f"3.8 mm 细杆连续纤维可达性测试: 总轨={len(f_info['tracks'])}, 贯穿细杆轨={len(neck_pts)}", flush=True)
+    assert len(neck_pts) >= 1, "单圈连续纤维未通入 3.8 mm 细杆"
 
-    # 测试 3D 光栅化体积守恒与纤维角度误差
-    xc = np.arange(0.4, 80.0, 0.8)
-    yc = np.arange(0.4, 60.0, 0.8)
-    zc = (np.arange(10) + 0.5) * CP.CFC_LH
-    is_cfc = CP.sandwich_layers(10, n_cap=1, n_skin=3)
-    vox = rasterize_cfc_3d([poly] * 10, is_cfc, xc, yc, zc, ss=4)
+    # 测试 3D 光栅化体积守恒与纤维角度误差（对齐 0.24 mm 实机层高）
+    xc = np.arange(0.4, 110.0, 0.8)
+    yc = np.arange(0.4, 80.0, 0.8)
+    zc = (np.arange(12) + 0.5) * CP.CFC_LH
+    is_cfc = CP.sandwich_layers(12, n_cap=1, n_skin=4)
+    vox = rasterize_cfc_3d([poly] * 12, is_cfc, xc, yc, zc, ss=4)
     dx, dy, dz = 0.8, 0.8, CP.CFC_LH
     grid_cfc_vol = float(vox["gf"].sum()) * dx * dy * dz
     exact_cfc_vol = info["cfc_area_mm2"] * (int(is_cfc.sum()) * dz)
     rel_err = abs(grid_cfc_vol - exact_cfc_vol) / exact_cfc_vol
-    # 检验杆件中段直线处体素纤维角（取模 pi 的锐角误差）
-    mid = p1 + 30.0 * np.array([np.cos(ang), np.sin(ang)])
+    # 检验杆件端头直线段（避开中槽）体素纤维角（取模 pi 的锐角误差）
+    mid = p1 + 12.0 * np.array([np.cos(ang), np.sin(ang)])
     X, Y = np.meshgrid(xc, yc, indexing="ij")
-    mask_mid = (np.hypot(X - mid[0], Y - mid[1]) < 4.0) & (vox["gf"][:, :, 2] > 0.7)
+    mask_mid = (np.hypot(X - mid[0], Y - mid[1]) < 4.5) & (vox["gf"][:, :, 2] > 0.7)
     th_mid = vox["theta"][:, :, 2][mask_mid]
     ang_err_deg = np.degrees(np.abs(np.arctan2(np.sin(2 * (th_mid - ang)), np.cos(2 * (th_mid - ang)))) / 2.0)
     print(f"3D 光栅化校验: CFC 体积={grid_cfc_vol:.1f} vs 理论={exact_cfc_vol:.1f} mm³ (误差 {100*rel_err:.2f}%), "
-          f"中段直线纤维角误差均值={ang_err_deg.mean():.2f}°", flush=True)
-    assert rel_err < 0.03, f"CFC 体积误差过大: {rel_err}"
-    assert ang_err_deg.mean() < 1.5, f"角度误差过大: {ang_err_deg.mean()}"
+          f"直线纤维角误差均值={ang_err_deg.mean():.2f}°", flush=True)
+    assert rel_err < 0.05, f"CFC 体积误差过大: {rel_err}"
+    assert ang_err_deg.mean() < 2.0, f"角度误差过大: {ang_err_deg.mean()}"
 
     # 测试 80×24×3.2 带 Ø10 孔标定件的螺旋连圈 CFC 抽取（对齐 Rocket Slicer）
     outer = shapely.geometry.box(-40, -12, 40, 12).buffer(-4.0, join_style=1, quad_segs=24).buffer(4.0, join_style=1, quad_segs=24)

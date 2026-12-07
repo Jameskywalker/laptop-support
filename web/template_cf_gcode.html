@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FibreSeeker 3 · G-code 逐层逐段回放器</title>
+<style>
+  :root {
+    --bg: #0f1318;
+    --panel: #161b22;
+    --panel2: #1c222b;
+    --ink: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --border: #262d36;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--ink);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+  header {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 9px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  header h1 { margin: 0; font-size: 14px; font-weight: 600; white-space: nowrap; }
+  .pill-group { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .btn, select {
+    background: var(--panel2); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.active { background: #1f3552; border-color: var(--accent); color: #fff; }
+  .btn.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  .btn.primary:hover { background: #388bfd; }
+  .spacer { flex: 1; }
+  .link-btn {
+    color: var(--accent); text-decoration: none; font-size: 12px;
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px;
+    background: var(--panel2); white-space: nowrap;
+  }
+  .link-btn:hover { border-color: var(--accent); }
+
+  main { flex: 1; display: flex; min-height: 0; }
+  #viewport-wrap {
+    flex: 1; position: relative; min-width: 0; background: #0b0e13;
+    display: flex; flex-direction: column;
+  }
+  #canvas {
+    flex: 1; width: 100%; height: 100%; display: block; cursor: grab;
+  }
+  #canvas:active { cursor: grabbing; }
+  #drop-overlay {
+    position: absolute; inset: 0; background: rgba(15, 19, 24, 0.85);
+    border: 2px dashed var(--accent); display: none;
+    align-items: center; justify-content: center; font-size: 18px; color: var(--accent);
+    pointer-events: none; z-index: 20;
+  }
+  #hud-top {
+    position: absolute; top: 10px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; pointer-events: none; gap: 10px;
+  }
+  .hud-card {
+    pointer-events: auto;
+    background: rgba(22, 27, 34, 0.88); backdrop-filter: blur(6px);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+    font-size: 12px; color: var(--muted);
+  }
+  .hud-card b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  #transport {
+    background: var(--panel); border-top: 1px solid var(--border);
+    padding: 8px 14px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .ctrl-row {
+    display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+  }
+  .ctrl-label { width: 64px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  input[type="range"] { flex: 1; accent-color: var(--accent); min-width: 100px; }
+  .val-box {
+    min-width: 125px; text-align: right; font-variant-numeric: tabular-nums;
+    font-size: 12px; color: var(--ink); white-space: nowrap;
+  }
+
+  aside {
+    width: 310px; background: var(--panel); border-left: 1px solid var(--border);
+    padding: 12px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+  }
+  .sec-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); margin: 0 0 6px 0; font-weight: 600;
+  }
+  .kv-grid {
+    display: grid; grid-template-columns: 1fr auto; gap: 4px 10px;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; font-variant-numeric: tabular-nums;
+  }
+  .kv-grid span.k { color: var(--muted); }
+  .kv-grid span.v { color: var(--ink); font-weight: 600; text-align: right; }
+  .toggle-list {
+    display: flex; flex-direction: column; gap: 6px;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .toggle-item {
+    display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;
+  }
+  .swatch {
+    width: 14px; height: 4px; border-radius: 2px; display: inline-block; flex-shrink: 0;
+  }
+  .swatch.dot { width: 8px; height: 8px; border-radius: 50%; margin: 0 3px; }
+  .note-box {
+    background: rgba(88, 166, 255, 0.08); border: 1px solid rgba(88, 166, 255, 0.25);
+    border-radius: 8px; padding: 8px 10px; font-size: 12px; color: var(--muted); line-height: 1.55;
+  }
+  .note-box b { color: var(--ink); }
+  #file-input { display: none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>FibreSeeker 3 · G-code 逐层逐段回放</h1>
+    <div id="preset-bar" class="pill-group"></div>
+    <button id="open-file-btn" class="btn">+ 打开 / 拖入本地 .gcode</button>
+    <input id="file-input" type="file" accept=".gcode,.gco,.txt" />
+    <div class="spacer"></div>
+    <a class="link-btn" href="cf_preview.html">← 返回 3D 支架总览</a>
+  </header>
+
+  <main>
+    <div id="viewport-wrap">
+      <div id="drop-overlay">松开鼠标即可解析并回放该 .gcode 文件</div>
+      <div id="hud-top">
+        <div class="hud-card" id="hud-info">加载中...</div>
+        <div class="hud-card" style="display:flex;gap:6px;align-items:center;">
+          <span id="hud-cursor">X — , Y —</span>
+          <button class="btn" id="fit-btn" style="padding:2px 8px;">自适应居中</button>
+        </div>
+      </div>
+      <canvas id="canvas"></canvas>
+
+      <div id="transport">
+        <div class="ctrl-row">
+          <span class="ctrl-label">打印层 Layer</span>
+          <button class="btn" id="prev-cf-btn" title="上一含碳纤层">⏮ CF</button>
+          <button class="btn" id="prev-layer-btn">◀</button>
+          <input id="layer-slider" type="range" min="0" max="0" value="0" />
+          <button class="btn" id="next-layer-btn">▶</button>
+          <button class="btn" id="next-cf-btn" title="下一含碳纤层">CF ⏭</button>
+          <span class="val-box" id="layer-val">0 / 0</span>
+        </div>
+        <div class="ctrl-row">
+          <span class="ctrl-label">层内步进</span>
+          <button class="btn primary" id="play-btn" style="min-width:64px;">▶ 播放</button>
+          <select id="speed-sel" title="回放倍率">
+            <option value="2">慢速</option>
+            <option value="8" selected>中速</option>
+            <option value="25">快速</option>
+            <option value="80">极速</option>
+          </select>
+          <input id="step-slider" type="range" min="0" max="0" value="0" />
+          <span class="val-box" id="step-val">0 / 0</span>
+        </div>
+      </div>
+    </div>
+
+    <aside>
+      <div>
+        <div class="sec-title">零件全局统计</div>
+        <div class="kv-grid" id="part-stats"></div>
+      </div>
+
+      <div>
+        <div class="sec-title">当前层信息</div>
+        <div class="kv-grid" id="layer-stats"></div>
+      </div>
+
+      <div>
+        <div class="sec-title">图层显示过滤</div>
+        <div class="toggle-list" id="filter-list"></div>
+      </div>
+
+      <div class="note-box">
+        <b>交互说明</b><br>
+        • 滚轮缩放、左键拖动画布，支持任意时刻 <b>层内步进回放</b>。<br>
+        • <b>金色线 (T0 U&gt;0)</b>：切刀前主动拉铺碳纤。<br>
+        • <b>珊瑚红 (T0 V-only)</b>：M2800 后固定 57 mm 无 U 自由铺设段。<br>
+        • <b>青色菱形 (M2800)</b>：每条轨道终点前 57.2 mm 的精确切刀位置。<br>
+        • 支持将电脑上任意 `.gcode` 拖入窗口直接离线解析。
+      </div>
+    </aside>
+  </main>
+</div>
+
+<script>
+const PRESETS = /*__GCODE_DATA__*/null || [];
+
+const KINDS = [
+  { id: 0, name: "T1 塑料墙 (0.42 mm)",   color: "#58a6ff", lw: 0.42, dash: null,   on: true },
+  { id: 1, name: "T1 塑料填充 (0.42 mm)", color: "#6e859e", lw: 0.42, dash: null,   on: true },
+  { id: 2, name: "T0 预切碳纤 (U>0)",     color: "#f0b429", lw: 0.80, dash: null,   on: true },
+  { id: 3, name: "T0 切后 57mm 自由段",   color: "#ff6b6b", lw: 0.80, dash: null,   on: true },
+  { id: 4, name: "T0 切后熨平 (7.4 mm)",  color: "#3fb950", lw: 0.65, dash: null,   on: true },
+  { id: 5, name: "G0 空移路径",           color: "#8b949e", lw: 0.25, dash: [3, 4], on: false },
+];
+let showCuts = true;
+let showBed = true;
+
+let activePresetIdx = 0;
+let layerIdx = 0;
+let stepIdx = 0;
+let playing = false;
+let rafId = null;
+const decodedCache = new Map(); // key -> Uint16Array
+
+// Camera: screen = world * scale + offset
+const cam = { cx: 150, cy: 150, scale: 2.5 };
+
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const presetBar = document.getElementById("preset-bar");
+const layerSlider = document.getElementById("layer-slider");
+const stepSlider = document.getElementById("step-slider");
+const playBtn = document.getElementById("play-btn");
+const speedSel = document.getElementById("speed-sel");
+
+function decodeGeom(preset, gid) {
+  const key = preset.key + ":" + gid;
+  if (decodedCache.has(key)) return decodedCache.get(key);
+  const g = preset.geoms[gid];
+  if (!g || !g.data || g.n === 0) {
+    const empty = new Uint16Array(0);
+    decodedCache.set(key, empty);
+    return empty;
+  }
+  const bin = atob(g.data);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const u16 = new Uint16Array(bytes.buffer);
+  decodedCache.set(key, u16);
+  return u16;
+}
+
+function activePreset() { return PRESETS[activePresetIdx] || null; }
+function activeLayer() {
+  const p = activePreset();
+  return p ? p.layers[layerIdx] : null;
+}
+
+function fitToPreset(p) {
+  if (!p || !p.layers.length) return;
+  let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+  const stepL = Math.max(1, Math.floor(p.layers.length / 8));
+  for (let i = 0; i < p.layers.length; i += stepL) {
+    const arr = decodeGeom(p, p.layers[i].gid);
+    for (let k = 0; k < arr.length; k += 5) {
+      if (arr[k] === 5) continue;
+      const x0 = arr[k + 1] * 0.01, y0 = arr[k + 2] * 0.01;
+      const x1 = arr[k + 3] * 0.01, y1 = arr[k + 4] * 0.01;
+      if (x0 < minX) minX = x0; if (x0 > maxX) maxX = x0;
+      if (x1 < minX) minX = x1; if (x1 > maxX) maxX = x1;
+      if (y0 < minY) minY = y0; if (y0 > maxY) maxY = y0;
+      if (y1 < minY) minY = y1; if (y1 > maxY) maxY = y1;
+    }
+  }
+  if (minX > maxX) { minX = 50; minY = 50; maxX = 250; maxY = 250; }
+  const rect = canvas.getBoundingClientRect();
+  const pad = 48;
+  const sx = Math.max(10, (rect.width - pad * 2) / Math.max(10, maxX - minX));
+  const sy = Math.max(10, (rect.height - pad * 2) / Math.max(10, maxY - minY));
+  cam.scale = Math.min(sx, sy);
+  cam.cx = 0.5 * (minX + maxX);
+  cam.cy = 0.5 * (minY + maxY);
+}
+
+function worldToScreen(wx, wy, w, h) {
+  return [
+    w * 0.5 + (wx - cam.cx) * cam.scale,
+    h * 0.5 - (wy - cam.cy) * cam.scale,
+  ];
+}
+
+function screenToWorld(sx, sy, w, h) {
+  return [
+    cam.cx + (sx - w * 0.5) / cam.scale,
+    cam.cy - (sy - h * 0.5) / cam.scale,
+  ];
+}
+
+function renderFilters() {
+  const box = document.getElementById("filter-list");
+  box.innerHTML = "";
+  for (const k of KINDS) {
+    const lbl = document.createElement("label");
+    lbl.className = "toggle-item";
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = k.on;
+    cb.onchange = () => { k.on = cb.checked; draw(); };
+    const sw = document.createElement("span");
+    sw.className = "swatch"; sw.style.background = k.color;
+    lbl.append(cb, sw, document.createTextNode(k.name));
+    box.appendChild(lbl);
+  }
+  const cutLbl = document.createElement("label");
+  cutLbl.className = "toggle-item";
+  const cutCb = document.createElement("input");
+  cutCb.type = "checkbox"; cutCb.checked = showCuts;
+  cutCb.onchange = () => { showCuts = cutCb.checked; draw(); };
+  const cutSw = document.createElement("span");
+  cutSw.className = "swatch dot"; cutSw.style.background = "#00e5ff";
+  cutLbl.append(cutCb, cutSw, document.createTextNode("M2800 切刀位置"));
+  box.appendChild(cutLbl);
+
+  const bedLbl = document.createElement("label");
+  bedLbl.className = "toggle-item";
+  const bedCb = document.createElement("input");
+  bedCb.type = "checkbox"; bedCb.checked = showBed;
+  bedCb.onchange = () => { showBed = bedCb.checked; draw(); };
+  const bedSw = document.createElement("span");
+  bedSw.className = "swatch"; bedSw.style.background = "#30363d";
+  bedLbl.append(bedCb, bedSw, document.createTextNode("300×300 mm 打印床网格"));
+  box.appendChild(bedLbl);
+}
+
+function renderPresets() {
+  presetBar.innerHTML = "";
+  PRESETS.forEach((p, idx) => {
+    const btn = document.createElement("button");
+    btn.className = "btn" + (idx === activePresetIdx ? " active" : "");
+    btn.textContent = p.label || p.name;
+    btn.onclick = () => selectPreset(idx);
+    presetBar.appendChild(btn);
+  });
+}
+
+function selectPreset(idx) {
+  stopPlay();
+  activePresetIdx = idx;
+  const p = activePreset();
+  renderPresets();
+  if (!p || !p.layers.length) return;
+  layerIdx = Math.min(p.layers.length - 1, Math.max(0, p.layers.findIndex(l => l.f_tracks > 0)));
+  if (layerIdx < 0) layerIdx = 0;
+  layerSlider.max = p.layers.length - 1;
+  layerSlider.value = layerIdx;
+  syncLayer(true);
+  fitToPreset(p);
+  draw();
+}
+
+function syncLayer(resetStep = true) {
+  const p = activePreset();
+  const ly = activeLayer();
+  if (!p || !ly) return;
+  const arr = decodeGeom(p, ly.gid);
+  const nSeg = Math.floor(arr.length / 5);
+  stepSlider.max = nSeg;
+  if (resetStep) {
+    stepIdx = nSeg;
+    stepSlider.value = stepIdx;
+  } else {
+    stepIdx = Math.min(stepIdx, nSeg);
+    stepSlider.value = stepIdx;
+  }
+  updateStats(p, ly, nSeg);
+}
+
+function updateStats(p, ly, nSeg) {
+  document.getElementById("layer-val").textContent =
+    `L${ly.idx}/${p.layers.length} · Z=${ly.z.toFixed(2)}`;
+  document.getElementById("step-val").textContent = `${stepIdx} / ${nSeg}`;
+  document.getElementById("hud-info").innerHTML =
+    `<b>${p.name}</b> · 第 <b>${ly.idx}/${p.layers.length}</b> 层 (Z=<b>${ly.z.toFixed(2)} mm</b>) · 碳纤轨 <b>${ly.f_tracks}</b>`;
+
+  document.getElementById("part-stats").innerHTML = `
+    <span class="k">文件名</span><span class="v">${p.name}</span>
+    <span class="k">总层数</span><span class="v">${p.layers.length} 层</span>
+    <span class="k">预切碳纤总长 (U)</span><span class="v">${p.total_u_m} m</span>
+    <span class="k">切后送丝总长 (V)</span><span class="v">${p.total_v_m} m</span>
+    <span class="k">PETG 耗材总长 (E)</span><span class="v">${p.total_e_m} m</span>
+    <span class="k">M2800 切刀总次数</span><span class="v">${p.total_cuts} 次</span>
+  `;
+
+  document.getElementById("layer-stats").innerHTML = `
+    <span class="k">层高 Z</span><span class="v">${ly.z.toFixed(2)} mm</span>
+    <span class="k">碳纤轨道数</span><span class="v">${ly.f_tracks}</span>
+    <span class="k">本层 M2800 切点</span><span class="v">${ly.cuts.length}</span>
+    <span class="k">本层 U / V</span><span class="v">${ly.u_mm} / ${ly.v_mm} mm</span>
+    <span class="k">本层 E (PETG)</span><span class="v">${ly.e_mm} mm</span>
+    <span class="k">几何线段数</span><span class="v">${nSeg}</span>
+  `;
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = "#0b0e13";
+  ctx.fillRect(0, 0, w, h);
+
+  // Build plate grid 0..300 mm
+  if (showBed) {
+    ctx.lineWidth = 1;
+    for (let x = 0; x <= 300; x += 25) {
+      const [sx0, sy0] = worldToScreen(x, 0, w, h);
+      const [sx1, sy1] = worldToScreen(x, 300, w, h);
+      ctx.strokeStyle = (x % 100 === 0) ? "#27303d" : "#181d25";
+      ctx.beginPath(); ctx.moveTo(sx0, sy0); ctx.lineTo(sx1, sy1); ctx.stroke();
+    }
+    for (let y = 0; y <= 300; y += 25) {
+      const [sx0, sy0] = worldToScreen(0, y, w, h);
+      const [sx1, sy1] = worldToScreen(300, y, w, h);
+      ctx.strokeStyle = (y % 100 === 0) ? "#27303d" : "#181d25";
+      ctx.beginPath(); ctx.moveTo(sx0, sy0); ctx.lineTo(sx1, sy1); ctx.stroke();
+    }
+    const [bx0, by0] = worldToScreen(0, 300, w, h);
+    const [bx1, by1] = worldToScreen(300, 0, w, h);
+    ctx.strokeStyle = "#3b4758";
+    ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
+  }
+
+  const p = activePreset();
+  const ly = activeLayer();
+  if (!p || !ly) { ctx.restore(); return; }
+
+  const arr = decodeGeom(p, ly.gid);
+  const nSeg = Math.min(stepIdx, Math.floor(arr.length / 5));
+
+  // Batch draw segments grouped by kind for fast 60fps canvas rendering
+  for (let kid = 0; kid < KINDS.length; kid++) {
+    const spec = KINDS[kid];
+    if (!spec.on) continue;
+    ctx.strokeStyle = spec.color;
+    ctx.lineWidth = Math.max(0.75, spec.lw * cam.scale * (kid === 2 || kid === 3 ? 0.92 : 0.72));
+    ctx.lineCap = "round";
+    ctx.setLineDash(spec.dash || []);
+    ctx.globalAlpha = kid === 5 ? 0.45 : (kid === 1 ? 0.65 : 0.95);
+    ctx.beginPath();
+    for (let i = 0; i < nSeg; i++) {
+      const base = i * 5;
+      if (arr[base] !== kid) continue;
+      const [sx0, sy0] = worldToScreen(arr[base + 1] * 0.01, arr[base + 2] * 0.01, w, h);
+      const [sx1, sy1] = worldToScreen(arr[base + 3] * 0.01, arr[base + 4] * 0.01, w, h);
+      ctx.moveTo(sx0, sy0);
+      ctx.lineTo(sx1, sy1);
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 1.0;
+
+  // Draw M2800 cut diamonds
+  if (showCuts && ly.cuts && ly.cuts.length && nSeg > 0) {
+    const r = Math.max(4, Math.min(8, cam.scale * 0.95));
+    ctx.strokeStyle = "#00e5ff";
+    ctx.fillStyle = "rgba(0, 229, 255, 0.25)";
+    ctx.lineWidth = 1.6;
+    for (const c of ly.cuts) {
+      const [sx, sy] = worldToScreen(c[0], c[1], w, h);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - r);
+      ctx.lineTo(sx + r, sy);
+      ctx.lineTo(sx, sy + r);
+      ctx.lineTo(sx - r, sy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+
+  // Highlight active printhead tip when scrubbing mid-layer
+  const totalSegs = Math.floor(arr.length / 5);
+  if (nSeg > 0 && nSeg < totalSegs) {
+    const base = (nSeg - 1) * 5;
+    const tx = arr[base + 3] * 0.01, ty = arr[base + 4] * 0.01;
+    const [hx, hy] = worldToScreen(tx, ty, w, h);
+    ctx.strokeStyle = "#ffffff";
+    ctx.fillStyle = KINDS[arr[base]] ? KINDS[arr[base]].color : "#fff";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(hx, hy, 5.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function stopPlay() {
+  playing = false;
+  if (rafId) cancelAnimationFrame(rafId);
+  rafId = null;
+  playBtn.textContent = "▶ 播放";
+}
+
+function startPlay() {
+  const p = activePreset();
+  const ly = activeLayer();
+  if (!p || !ly) return;
+  const maxStep = Math.floor(decodeGeom(p, ly.gid).length / 5);
+  if (stepIdx >= maxStep) stepIdx = 0;
+  playing = true;
+  playBtn.textContent = "⏸ 暂停";
+  const tick = () => {
+    if (!playing) return;
+    const speed = parseInt(speedSel.value, 10) || 8;
+    const curL = activeLayer();
+    const nSeg = Math.floor(decodeGeom(p, curL.gid).length / 5);
+    stepIdx = Math.min(nSeg, stepIdx + speed);
+    stepSlider.value = stepIdx;
+    updateStats(p, curL, nSeg);
+    draw();
+    if (stepIdx >= nSeg) {
+      if (layerIdx + 1 < p.layers.length) {
+        layerIdx += 1;
+        layerSlider.value = layerIdx;
+        syncLayer(true);
+        stepIdx = 0;
+        stepSlider.value = 0;
+      } else {
+        stopPlay();
+        return;
+      }
+    }
+    rafId = requestAnimationFrame(tick);
+  };
+  rafId = requestAnimationFrame(tick);
+}
+
+playBtn.onclick = () => { if (playing) stopPlay(); else startPlay(); };
+
+layerSlider.oninput = () => {
+  stopPlay();
+  layerIdx = parseInt(layerSlider.value, 10);
+  syncLayer(true);
+  draw();
+};
+
+stepSlider.oninput = () => {
+  stopPlay();
+  stepIdx = parseInt(stepSlider.value, 10);
+  const p = activePreset(), ly = activeLayer();
+  if (p && ly) updateStats(p, ly, Math.floor(decodeGeom(p, ly.gid).length / 5));
+  draw();
+};
+
+function stepLayer(delta) {
+  const p = activePreset();
+  if (!p) return;
+  stopPlay();
+  layerIdx = Math.max(0, Math.min(p.layers.length - 1, layerIdx + delta));
+  layerSlider.value = layerIdx;
+  syncLayer(true);
+  draw();
+}
+
+function jumpCf(dir) {
+  const p = activePreset();
+  if (!p) return;
+  stopPlay();
+  for (let i = layerIdx + dir; i >= 0 && i < p.layers.length; i += dir) {
+    if (p.layers[i].f_tracks > 0 || p.layers[i].u_mm > 0) {
+      layerIdx = i;
+      layerSlider.value = layerIdx;
+      syncLayer(true);
+      draw();
+      return;
+    }
+  }
+}
+
+document.getElementById("prev-layer-btn").onclick = () => stepLayer(-1);
+document.getElementById("next-layer-btn").onclick = () => stepLayer(1);
+document.getElementById("prev-cf-btn").onclick = () => jumpCf(-1);
+document.getElementById("next-cf-btn").onclick = () => jumpCf(1);
+document.getElementById("fit-btn").onclick = () => { fitToPreset(activePreset()); draw(); };
+
+// Pan & zoom on canvas
+let dragging = false, lastX = 0, lastY = 0;
+canvas.addEventListener("mousedown", (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+});
+window.addEventListener("mouseup", () => { dragging = false; });
+window.addEventListener("mousemove", (e) => {
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+    const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+    document.getElementById("hud-cursor").textContent = `X ${wx.toFixed(1)} , Y ${wy.toFixed(1)} mm`;
+  }
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  cam.cx -= dx / cam.scale;
+  cam.cy += dy / cam.scale;
+  draw();
+});
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const [wx0, wy0] = screenToWorld(mx, my, rect.width, rect.height);
+  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  cam.scale = Math.max(0.4, Math.min(80, cam.scale * factor));
+  const [wx1, wy1] = screenToWorld(mx, my, rect.width, rect.height);
+  cam.cx += (wx0 - wx1);
+  cam.cy += (wy0 - wy1);
+  draw();
+}, { passive: false });
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === " ") { e.preventDefault(); playBtn.click(); }
+  else if (e.key === "ArrowUp" || e.key === "PageUp") { e.preventDefault(); stepLayer(1); }
+  else if (e.key === "ArrowDown" || e.key === "PageDown") { e.preventDefault(); stepLayer(-1); }
+});
+window.addEventListener("resize", draw);
+
+// Offline browser G-code parser so any local .gcode can be dropped right into the page
+function parseGcodeTextJS(name, text) {
+  const rawLines = text.split(/\r?\n/);
+  let curX = 0, curY = 0, curZ = 0;
+  let tool = "T0", pRole = 0, inPrime = true, cutActive = false, ironPending = false;
+  const layers = [], geoms = [], geomMap = new Map();
+  let curLayer = null;
+  const q = (v) => Math.min(65535, Math.max(0, Math.round(v * 100)));
+
+  const finalizeLayer = (ly) => {
+    const arr = new Uint16Array(ly.rawSegs);
+    const bytes = new Uint8Array(arr.buffer);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 8192) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    }
+    const b64 = btoa(bin);
+    let gid = geomMap.get(b64);
+    if (gid === undefined) {
+      gid = geoms.length;
+      geomMap.set(b64, gid);
+      geoms.push({ n: arr.length / 5, data: b64 });
+    }
+    delete ly.rawSegs;
+    ly.gid = gid;
+    ly.u_mm = +ly.u_mm.toFixed(1);
+    ly.v_mm = +ly.v_mm.toFixed(1);
+    ly.e_mm = +ly.e_mm.toFixed(1);
+    layers.push(ly);
+  };
+
+  for (const l of rawLines) {
+    if (l.includes("thumbnail begin")) break;
+    if (l.startsWith("; End priming")) inPrime = false;
+    else if (l.startsWith("; LAYER:")) {
+      const m = l.match(/\[([^\]]+)\]/);
+      const zv = m ? parseFloat(m[1]) : curZ;
+      if (curLayer) finalizeLayer(curLayer);
+      curLayer = { idx: layers.length + 1, z: +zv.toFixed(3), rawSegs: [], cuts: [], u_mm: 0, v_mm: 0, e_mm: 0, f_tracks: 0 };
+    } else if (l.startsWith("T0")) { tool = "T0"; cutActive = false; ironPending = false; }
+    else if (l.startsWith("T1")) { tool = "T1"; cutActive = false; ironPending = false; }
+    else if (l.startsWith("; Inset") || l.startsWith("; Skirt")) pRole = 0;
+    else if (l.startsWith("; Solid infill") || l.startsWith("; Cellular infill") || l.startsWith("; Bottom") || l.startsWith("; Top")) pRole = 1;
+    else if (l.startsWith("; Debug: MovePolygon starts") && tool === "T0") {
+      cutActive = false; ironPending = false;
+      if (curLayer && !inPrime) curLayer.f_tracks += 1;
+    } else if (l.startsWith("M2800") && tool === "T0") {
+      cutActive = true;
+      if (curLayer && !inPrime) curLayer.cuts.push([+curX.toFixed(2), +curY.toFixed(2)]);
+    } else if (l.startsWith("; Cutting completed.") && tool === "T0") {
+      cutActive = false; ironPending = true;
+    } else if (l.startsWith("G0 ") || l.startsWith("G1 ") || l.startsWith("G2 ") || l.startsWith("G3 ")) {
+      let nx = curX, ny = curY, nz = curZ, eV = 0, uV = 0, vV = 0, iOff = 0, jOff = 0;
+      const re = /([XYZUVEIJP])([-+]?\d*\.?\d+)/g;
+      let m;
+      while ((m = re.exec(l)) !== null) {
+        const val = parseFloat(m[2]);
+        if (m[1] === "X") nx = val;
+        else if (m[1] === "Y") ny = val;
+        else if (m[1] === "Z") nz = val;
+        else if (m[1] === "E") eV = val;
+        else if (m[1] === "U") uV = val;
+        else if (m[1] === "V") vV = val;
+        else if (m[1] === "I") iOff = val;
+        else if (m[1] === "J") jOff = val;
+      }
+      if (curLayer && !inPrime) {
+        const ds = Math.hypot(nx - curX, ny - curY);
+        const isRestart = l.includes("Extrude restart");
+        if (l.startsWith("G1 ")) {
+          if (eV > 0) curLayer.e_mm += eV;
+          if (uV > 0 && !isRestart) curLayer.u_mm += uV;
+          if (vV > 0 && !isRestart) curLayer.v_mm += vV;
+        }
+        if (ds > 1e-4) {
+          if (l.startsWith("G0 ")) {
+            const k = ironPending ? 4 : 5;
+            if (ironPending) ironPending = false;
+            if (Math.abs(nz - curZ) < 1e-4 && ds > 0.35) {
+              curLayer.rawSegs.push(k, q(curX), q(curY), q(nx), q(ny));
+            }
+          } else if (l.startsWith("G1 ")) {
+            if (tool === "T1" && eV > 0) {
+              curLayer.rawSegs.push(pRole, q(curX), q(curY), q(nx), q(ny));
+            } else if (tool === "T0" && (vV > 0 || uV > 0) && !isRestart) {
+              const k = (cutActive || uV === 0) ? 3 : 2;
+              curLayer.rawSegs.push(k, q(curX), q(curY), q(nx), q(ny));
+            }
+          } else if ((l.startsWith("G2 ") || l.startsWith("G3 ")) && tool === "T1" && eV > 0) {
+            const cx = curX + iOff, cy = curY + jOff, r = Math.hypot(curX - cx, curY - cy);
+            if (r >= 1e-6) {
+              const ccw = l.startsWith("G3 ");
+              let a0 = Math.atan2(curY - cy, curX - cx), a1 = Math.atan2(ny - cy, nx - cx);
+              let da = a1 - a0;
+              if (ccw && da <= 1e-6) da += 2 * Math.PI;
+              if (!ccw && da >= -1e-6) da -= 2 * Math.PI;
+              const n = Math.max(6, Math.ceil(Math.abs(da) * r / 0.45));
+              let px = curX, py = curY;
+              for (let s = 1; s <= n; s++) {
+                const a = a0 + da * (s / n);
+                const qx = cx + r * Math.cos(a), qy = cy + r * Math.sin(a);
+                curLayer.rawSegs.push(pRole, q(px), q(py), q(qx), q(qy));
+                px = qx; py = qy;
+              }
+            }
+          }
+        }
+      }
+      curX = nx; curY = ny; curZ = nz;
+    }
+  }
+  if (curLayer && curLayer.rawSegs.length) finalizeLayer(curLayer);
+  return {
+    key: "local_" + Date.now(),
+    label: "本地 · " + name,
+    name,
+    geoms,
+    layers,
+    total_u_m: +(layers.reduce((a, b) => a + b.u_mm, 0) / 1000).toFixed(2),
+    total_v_m: +(layers.reduce((a, b) => a + b.v_mm, 0) / 1000).toFixed(2),
+    total_e_m: +(layers.reduce((a, b) => a + b.e_mm, 0) / 1000).toFixed(2),
+    total_cuts: layers.reduce((a, b) => a + b.cuts.length, 0),
+  };
+}
+
+function loadLocalFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const parsed = parseGcodeTextJS(file.name, reader.result);
+    if (!parsed.layers.length) {
+      alert("未能在文件中识别到 ; LAYER: 分层标记");
+      return;
+    }
+    PRESETS.push(parsed);
+    selectPreset(PRESETS.length - 1);
+  };
+  reader.readAsText(file);
+}
+
+const fileInput = document.getElementById("file-input");
+document.getElementById("open-file-btn").onclick = () => fileInput.click();
+fileInput.onchange = () => { loadLocalFile(fileInput.files[0]); fileInput.value = ""; };
+
+const wrap = document.getElementById("viewport-wrap");
+const dropOverlay = document.getElementById("drop-overlay");
+wrap.addEventListener("dragover", (e) => { e.preventDefault(); dropOverlay.style.display = "flex"; });
+wrap.addEventListener("dragleave", () => { dropOverlay.style.display = "none"; });
+wrap.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dropOverlay.style.display = "none";
+  if (e.dataTransfer.files.length) loadLocalFile(e.dataTransfer.files[0]);
+});
+
+renderFilters();
+if (PRESETS.length) selectPreset(0);
+else {
+  document.getElementById("hud-info").textContent = "未嵌入预置文件，请拖入本地 .gcode 查看";
+  draw();
+}
+</script>
+</body>
+</html>

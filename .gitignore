@@ -5,5 +5,6 @@ __pycache__/
 #   run_all.sh（二维支撑、面板、横梁、装配体、网页）、run_noinfill.sh（无填充三维支撑）、run_link3d.sh（三维面板 / 后横梁）、
 #   clip_trial.py（插指 + U 形卡子）、pads.py（TPU 垫）
 out/
-# make_web*.py 由 web/template*.html 生成的预览网页
+# make_web*.py / cf_*_web.py 由 web/template*.html 生成的预览与回放网页
 web/*_preview.html
+web/*_viewer.html

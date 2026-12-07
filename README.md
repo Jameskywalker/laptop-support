@@ -574,27 +574,25 @@ STAND_VARIANT=desk40 .venv/bin/python link3d.py --part panel --out out/desk40/li
 
 ## 连续碳纤维优化分支（`fibreseek-cf` · FibreSeeker 3）
 
-`fibreseek-cf` 分支针对 **Anisoprint / FibreSeeker 3 连续碳纤维共挤（CFC，X-CCF 预浸丝束 + PETG）** 重新设计并验证了 `desk40` 整套方案，区别于普通短切碳纤（Chopped CF，仅各项同性模量约提升 1.5~2 倍且无连续路径要求）：
+`fibreseek-cf` 分支针对 **Anisoprint / FibreSeeker 3 连续碳纤维共挤（CFC，X-CCF 预浸丝束 + PETG）** 重新设计、对齐真实硬件与 Rocket Slicer `v1.4.1` 切片物理规范，并通过了云端 RTX 4090 正交各向异性 GPU FEA 复核与可直接上机打印的全套 Klipper G-code 生成/审计（[cf_gcode.py](cf_gcode.py)）：
 
-- **物理建模与制造工艺匹配**（[cf_params.py](cf_params.py)、[cf_fiber.py](cf_fiber.py)）：
-  - X-CCF 保守取 `E1 = 65 GPa`（官方 82 GPa）、`E2 = 3.0 GPa`、`E3 = 1.5 GPa`、`G12 = 1.3 GPa`、`G13 = G23 = 0.7 GPa`，体密度 `1.45 g/cm³`。
-  - 严格对齐 FibreSeeker 3 双喷头参数（FFF `0.4 mm` 喷嘴 / `0.42 mm` 线宽 / `0.16 mm` 层高；CFC `0.7 mm` 喷嘴 / `0.68 mm` 线宽 / `0.32 mm` 宏层高；成型台 `300 × 300 × 245 mm`）。
-  - 连续纤维必须按闭合回路布置：要求杆件与壁厚保留 `2×0.42 + 4×0.68 = 3.56 mm` 以上才能放下 2 圈闭合 CFC 回路，避免锐角急弯与过短孤立回路。
-- **2D 各向异性拓扑 + 2.5D 三明治夹芯重构 + 精确 3D 正交各向异性 GPU 复核**（[cf_topopt.py](cf_topopt.py)、[cf_cad.py](cf_cad.py)、[cf_fea.py](cf_fea.py)）：
-  - **支撑 ×2**（`50.43 g/片`，厚 `T_CF = 9.60 mm` 较 PETG `15.0 mm` 减薄 36%）：上下各 7 层 2 圈 CFC 蒙皮（`14/30` 层，X-CCF `58.46 m/片`）+ `65%` PETG 三角芯填充；保持原有刚性插指截面不变，仅按新板厚缩放轴向凹槽。
-  - **面板 ×1**（`35.33 g`，中跨高 `H_mid = 5.12 mm` 较 PETG `16.0 mm` 大幅减薄）：顶部拉平 + 双侧边纵梁 + X 形腹板桁架，12 层 2 圈 CFC 加强（X-CCF `44.23 m`），最小内孔转弯半径 `5.23 mm`。
-  - **后横梁 ×1**（`27.31 g`，中跨高 `H_mid = 6.40 mm` 并设 `10.24 mm` 过渡台阶）：双加强筋 + X 形桁架，15 层 2 圈 CFC 加强（X-CCF `28.07 m`），最小内孔转弯半径 `3.16 mm`。
-  - **卡子 ×6**（`2.52 g/个`，合计 `15.12 g`）：保留纯 PETG 弹性结构不放纤维，便于卡扣装配回弹。
-  - 全部零件悬空面积 `0.0 mm²`，装配体干涉体积 `0 mm³`，并自动导出 FibreSeek Aura 可直接加载的 `*_cfc_mask.stl` 与分区配方 `out/desk40/cf/aura_recipe.json`。
+- **真实硬件与切片工艺对齐**（[cf_params.py](cf_params.py)、[cf_fiber.py](cf_fiber.py)、[cf_gcode.py](cf_gcode.py)）：
+  - X-CCF 保守取 `E1 = 65 GPa`（实测均值 82 GPa）、`E2 = 3.0 GPa`、`E3 = 1.5 GPa`、`G12 = 1.3 GPa`、`G13 = G23 = 0.7 GPa`，PETG 基体密度 `1.27 g/cm³`，X-CCF 丝束线密度 `0.102 g/m`。
+  - 通过逆向实测 `sample_rocket.gcode`，严格锁定双喷头实机规范：FFF `0.4 mm` 喷嘴 / `0.42 mm` 外壁线宽（双外壁共 `0.84 mm`）/ `0.24 mm` 层高；CFC `0.7 mm` 喷嘴 / `0.80 mm` 共挤道宽 / `0.24 mm` 等层高；成型台 `300 × 300 × 245 mm`；单轨 `M2800` 切刀后强制 `57.2 mm` 自由段（`57.0 mm` V-only 送丝 + `0.2 mm` G0 抬步）与 `7.4 mm` 熨平收尾，最小连续轨道长 `L_MIN_CFC = 68.0 mm`。
+  - 连续纤维采用 `spiralize_cfc_tracks` 双圈螺旋闭环布置，要求最短独立闭合杆宽 ≥ `2×0.84 + 2×0.80 = 3.28 mm`（主承力双圈 `4.88 mm`）。
+- **2D 各向异性拓扑 + 2.5D 三明治夹芯重构 + 3D GPU 复核 + 直出 G-code**（[cf_topopt.py](cf_topopt.py)、[cf_cad.py](cf_cad.py)、[cf_fea.py](cf_fea.py)、[cf_gcode_web.py](cf_gcode_web.py)）：
+  - **支撑 ×2**（`61.56 g/片`，厚 `T_CF = 9.60 mm` 较 PETG `15.0 mm` 减薄 36%）：40 层（`0.24 mm/层`），上下对称 9 层双圈螺旋 CFC 蒙皮（`18/40` 层，物理/审计用丝量：`aura` 轮廓 `66.58 m/片` / `G-code U = 58.40 m/片`），内孔最小转弯半径 `2.90 mm`。
+  - **面板 ×1**（`51.91 g`，中跨高 `H_mid = 5.28 mm`，插指端 `H_joint = 15.84 mm`）：66 层，18 层双圈 CFC 加强（`aura` 轮廓 `58.08 m` / `G-code U = 53.98 m`），内孔转弯半径 `1.13 mm`。
+  - **后横梁 ×1**（`43.82 g`，中跨高 `H_mid = 7.68 mm`，过渡台阶 `11.52 mm`，插指端 `15.84 mm`）：66 层，22 层 CFC 加强（`aura` 轮廓 `31.27 m` / `G-code U = 25.57 m`），内孔转弯半径 `1.03 mm`。
+  - **卡子 ×6**（`2.58 g/个`，合计 `15.48 g`）：纯 PETG 弹性锁止结构不放碳纤。
+  - 全部零件悬空面积 `0.0 mm²`，装配体 5 组接触对干涉体积 `0 mm³`；通过 `cf_gcode.py --stand` 直接合成并审计全套 5 盘可上机 Klipper `.gcode`（`out/desk40/cf/gcode/*.gcode`），并生成交互式 3D 预览页 [web/cf_preview.html](web/cf_preview.html) 与逐层逐段 G-code 回放页 [web/cf_gcode_viewer.html](web/cf_gcode_viewer.html)。
 
-| 部件 | PETG 正式基准 | `fibreseek-cf`（X-CCF+PETG） | 变化 / 备注 |
+| 部件 | PETG 正式基准 | `fibreseek-cf`（X-CCF+PETG） | 云端 RTX 4090 3D FEA 复核结果 |
 | --- | --- | --- | --- |
-| 支撑（单件 / ×2） | `74.3 g` (`T=15.0 mm`) | `50.43 g` (`T=9.60 mm`, X-CCF `58.46 m`) | 减重 `-32.1%`；加权柔度比 `0.5235`（vs PETG 3D `1.0437×`）；150 N 屈曲 `λ = 44.56 / 23.98` |
-| 面板（×1） | `59.8 g` (`H=16.0 mm`) | `35.33 g` (`H_mid=5.12 mm`, X-CCF `44.23 m`) | 减重 `-40.9%`；加权柔度比 `1.0443`（vs PETG CAD `1.8024`，面内 `0.6501`）；全工况 `TW999 ≤ 0.362` |
-| 后横梁（×1） | `29.6 g` (`H=16.0 mm`) | `27.31 g` (`H_mid=6.40 mm`, X-CCF `28.07 m`) | 减重 `-7.7%`；加权柔度比 `0.8759`（vs PETG CAD `2.3758`，面内 `0.5309`）* |
-| 四结构件合计 / 含 6 卡子整套 | `237.9 g` / `249.4 g` | `163.5 g` / `178.62 g` | **减重 `-31.3%`**；整套 X-CCF 总用丝 `189.22 m` |
-
-<sub>* 说明：后横梁在 `1 N·m` 极端绕横向轴扭转工况下刚度已达 PETG CAD 的约 `2.25×`（`ratio_petg_cad = 0.444`），但 `6.4 mm → 10.24 mm → 16.0 mm` 台阶根部局部横向/剪切组合应力给出 `Tsai-Wu_999 = 1.52`（其他 9 个工况均 `≤ 0.213`）；如需进一步加厚中跨或开展全 3D 参数/路径联合优化与高分辨率复核，建议在租用的大显存云端 GPU（如 `vastai`）上统一运行以缩短耗时。</sub>
+| 支撑（单件 / ×2） | `74.3 g` (`T=15.0 mm`) | `61.56 g` (`T=9.60 mm`, 40层, G-code `U=58.40 m`) | 减重 `-17.1%`；加权柔度比 `0.4581`（vs PETG 3D **`0.9133×`** 更刚硬）；150 N 屈曲 `λ = 62.75 / 22.45` |
+| 面板（×1） | `59.8 g` (`H=16.0 mm`) | `51.91 g` (`H_mid=5.28 mm`, 66层, G-code `U=53.98 m`) | 减重 `-13.2%`；加权柔度比 `1.0110`（远优于 PETG CAD `1.8024`，面内 `0.6833`）；11 工况 `TW999 ≤ 0.2235` |
+| 后横梁（×1） | `29.6 g` (`H=16.0 mm`) | `43.82 g` (`H_mid=7.68 mm`, 66层, G-code `U=25.57 m`) | 加权柔度比 `0.9679`（远优于 PETG CAD `2.3758`，面内 `0.7032`）；11 工况 `TW999 ≤ 0.3205`（已彻底消除薄壁扭转高应力） |
+| 四结构件合计 / 含 6 卡子整套 | `237.9 g` / `249.4 g` | `218.85 g` / `234.33 g` | 四结构件减重 **`-8.0%`**，整套比刚度显著提升；G-code 碳纤切刀 `M2800` 切后自由段实测均严格为 `56.994–57.009 mm` |
 
 ## 重新生成
 
@@ -614,5 +612,6 @@ TOPO_GPU=0 ./run_all.sh      # 装了 GPU 依赖也强制用 CPU
 .venv/bin/python make_web.py desk40 raised25   # 只重新生成网页
 ./run_noinfill.sh            # 支撑首选：无填充三维「横梁接口只留夹头」（需要 CUDA 显卡）
 ./run_link3d.sh             # 面板（60 g）、后横梁（30 g）的无填充三维优化，插指版（需要 CUDA 显卡；正式网格约 17 GB 显存）
-./run_cf.sh                 # FibreSeeker 3 连续碳纤维闭环流程（2D 各向异性优化 + CAD/Aura Mask + 3D 复核 + web/cf_preview.html，3D 复核耗时较长，大算力优化/复核建议在 vastai 云端 GPU 上运行）
+./run_cf.sh                 # FibreSeeker 3 连续碳纤维闭环流程（2D 各向异性优化 + CAD/Aura Mask + 3D 复核 + web/cf_preview.html）
+STAND_VARIANT=desk40 .venv/bin/python cf_gcode.py --selftest --stand && .venv/bin/python cf_gcode_web.py   # 合成并审计 5 盘可打印 Klipper G-code，并生成 web/cf_gcode_viewer.html
 ```

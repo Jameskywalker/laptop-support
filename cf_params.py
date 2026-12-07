@@ -18,16 +18,16 @@ BED_W, BED_D, BED_H = 300.0, 300.0, 245.0
 
 FFF_NOZZLE = 0.4          # FFF 塑料喷嘴直径
 CFC_NOZZLE = 0.7          # CFC 连续纤维共挤喷嘴直径
-FFF_LINE_W = 0.42         # FFF 外壁挤出线宽
-CFC_LINE_W = 0.68         # CFC 连续纤维单道共挤宽度（含基体包覆）
-FFF_LH = 0.16             # FFF 微层高（mm）
-CFC_LH = 0.32             # CFC 宏观复合层高（= 2 × FFF_LH）
+FFF_LINE_W = 0.42         # FFF 外壁挤出线宽（Rocket Slicer Inset0/XP 实测）
+CFC_LINE_W = 0.80         # CFC 连续纤维单道共挤宽度（Rocket Slicer InsetXF 实测 0.80 mm）
+FFF_LH = 0.24             # FFF 标准层高（与 CFC 宏层高对齐）
+CFC_LH = 0.24             # CFC 标准宏观层高（sample_rocket.gcode 实测）
 
-# 连续纤维 DFM 规则
-W_MIN_CFC = 3.0           # 最小可绕闭环结构杆宽（0.42*2 + 0.68*2 = 2.20 mm 单圈闭环 + 裕量）
-W_REC_2LOOP = 3.6         # 推荐双圈闭环主承力杆宽（0.42*2 + 0.68*4 = 3.56 mm）
+# 连续纤维 DFM 规则（对齐 FibreSeeker 3 双圈塑料外壁 2×0.42=0.84 mm + 58 mm 切刀）
+W_MIN_CFC = 3.28          # 单圈闭环最小可切杆宽：2*(2*0.42) + 2*0.80 = 3.28 mm
+W_REC_2LOOP = 4.88        # 双圈螺旋闭环主承力杆宽：2*(2*0.42) + 4*0.80 = 4.88 mm
 R_MIN_CFC = 2.0           # 连续纤维平滑转弯最小内倒圆半径
-L_MIN_CFC = 30.0          # 最小有效连续纤维闭环周长（低于此值 Aura 易跳过或切纤）
+L_MIN_CFC = 68.0          # 最小可切连续纤维轨道长度（锚定6.6 + 张紧2.0 + 泄力2.0 + 切后57.2 ≈ 68 mm）
 
 # ---------------- 材料参数 ----------------
 # 纯塑基体（PETG，层间模量按 KZ=0.5 折减）
@@ -36,7 +36,7 @@ PETG_MAT = dict(
     E=2500.0,
     nu=0.35,
     kz=0.50,
-    rho=1.24,             # g/cm³
+    rho=1.27,             # g/cm³（Rocket Slicer 实测）
 )
 
 # 连续碳纤维共挤复合道（X-CCF 1K + PETG，体积分数 ~60%）
@@ -53,7 +53,7 @@ CFC_MAT = dict(
     nu13=0.30,
     nu23=0.35,
     rho=1.45,             # 复合道等效密度 g/cm³（含共挤基体）
-    xccf_g_per_m=0.115,   # 1K X-CCF 预浸碳丝线密度 g/m（其余为共挤 PETG 基体）
+    xccf_g_per_m=0.102,   # 1K X-CCF 预浸碳丝线密度 g/m（Rocket Slicer LinearDensity=102.0）
     # 强度极限（MPa，保守设计值，用于 Tsai-Wu 与安全裕度校核）
     S1_T=700.0,           # 纤维轴向拉伸（datasheet 859 MPa）
     S1_C=400.0,           # 纤维轴向压缩
@@ -66,17 +66,17 @@ CFC_MAT = dict(
     S23=18.0,
 )
 
-# ---------------- 纤薄化产品尺寸（保持现有插指+U形卡子接口截面不变） ----------------
-T_CF = 9.60               # 支撑新厚度 = 30 × 0.32 mm（较 PETG 15.0 mm 减薄 36%）
-N_LAYERS_SUP = int(round(T_CF / CFC_LH))    # 30 宏观层
+# ---------------- 纤薄化产品尺寸（保持现有插指+U形卡子接口截面不变，整数倍对齐 0.24 mm 实机层高） ----------------
+T_CF = 9.60               # 支撑新厚度 = 40 × 0.24 mm（较 PETG 15.0 mm 减薄 36%）
+N_LAYERS_SUP = int(round(T_CF / CFC_LH))    # 40 层
 SPACING_CF = P.SPACING                      # 两支撑中心距仍为 220.0 mm
 HALF_CF = (SPACING_CF - T_CF) / 2.0         # 支撑内侧面 X = ±105.2 mm
 L_CF = 2.0 * HALF_CF                        # 两支撑内侧面间距 = 210.4 mm
 
-# 面板与后横梁端头保持 16.0 mm 接口高度与 30.4×16.4 mm 方槽匹配，跨中减薄为等高连续纤维桁架
-H_LINK_JOINT = P.BEAM_W                     # 16.0 mm = 50 宏观层
-H_PANEL_CF = 5.12                           # 面板跨中主体高度 = 16 宏观层（1 cap + 4 CFC + 6 芯层 + 4 CFC + 1 cap）
-H_BEAM_CF = 6.40                            # 后横梁跨中主体高度 = 20 宏观层（1 cap + 4 CFC + 10 芯层 + 4 CFC + 1 cap）
+# 面板与后横梁端头取 15.84 mm (= 66 × 0.24 mm，配合 16.4 mm 方槽单边留 0.28 mm 裕量)，跨中减薄为连续纤维桁架
+H_LINK_JOINT = 15.84      # 66 × 0.24 mm
+H_PANEL_CF = 5.28         # 面板跨中主体高度 = 22 × 0.24 mm（2 cap + 6 CFC + 6 芯层 + 6 CFC + 2 cap）
+H_BEAM_CF = 7.68          # 后横梁跨中主体高度 = 32 × 0.24 mm（2 cap + 6 CFC + 16 芯层 + 6 CFC + 2 cap）
 
 # 插指轴向位置随支撑厚度 T_CF 同步缩放（保持截面径向尺寸与 U 形卡子 100% 不变）
 NOTCH_U0_CF = round(T_CF - 0.2, 4)                          # 9.4 mm
@@ -84,20 +84,20 @@ NOTCH_U1_CF = round(T_CF + P.CLIP_T + P.CLIP_PLAY, 4)       # 14.8 mm
 FING_LEN_CF = round(NOTCH_U1_CF + 3.8, 4)                   # 18.6 mm
 ROOT_BAND_CF = 3.0                                          # 台肩固定带厚度
 
-# 支撑接口夹头加宽至 3.2 mm，以容纳完整的连续碳纤闭环
-CLAMP_WALL_CF = 3.2
+# 支撑接口夹头加宽至 3.6 mm（≥ 3.28 mm，容纳双圈外墙 + 至少 1 圈 0.80 mm 连续碳纤闭环）
+CLAMP_WALL_CF = 3.6
 CLAMP_U0_CF = P.CLAMP_U0                                    # 12.0 mm
 KEEP_U0_CF = P.KEEP_U0                                      # 10.8 mm
 
-# 默认夹芯铺层方案
-SUP_CFC_CAP = 1           # 底/顶纯塑封表面宏观层数（1 层 = 0.32 mm = 2×0.16 mm 微层）
-SUP_CFC_SKIN = 7          # 底/顶各 7 层 CFC（2.24 mm 面板，共 14 层 CFC / 30 层）
-SUP_CORE_INFILL = 0.65    # 支撑中段 14 层纯 PETG 芯层：2 圈实心外壁 + 65% Gyroid 芯（接口夹头 100% 实心）
-PANEL_CFC_CAP = 1
-PANEL_CFC_SKIN = 4        # 面板跨中 16 层内底/顶各 4 层 CFC（1.28 mm 面板，共 8 层 CFC）
+# 默认夹芯铺层方案（0.24 mm 层高）
+SUP_CFC_CAP = 3           # 底/顶纯塑封表面层数（3 层 = 0.72 mm）
+SUP_CFC_SKIN = 9          # 底/顶各 9 层 CFC（2.16 mm + 2.16 mm = 18 层 CFC / 40 层）
+SUP_CORE_INFILL = 0.65    # 支撑中段 16 层纯 PETG 芯层：2 圈实心外壁 + 65% 芯（接口夹头 100% 实心）
+PANEL_CFC_CAP = 2
+PANEL_CFC_SKIN = 6        # 面板跨中 22 层内底/顶各 6 层 CFC（共 12 层 CFC + 端头顶 6 层）
 PANEL_CORE_INFILL = 0.35  # 面板中段纯 PETG 芯层填充率（2 圈实心壁 + 35% 芯，端头插指/台肩 100% 实心）
-BEAM_CFC_CAP = 1
-BEAM_CFC_SKIN = 4         # 后横梁跨中 20 层内底/顶各 4 层 CFC（1.28 mm 面板，共 8 层 CFC）
+BEAM_CFC_CAP = 2
+BEAM_CFC_SKIN = 6         # 后横梁跨中 32 层内底/顶各 6 层 CFC（共 12 层 CFC + 台阶/端头增强）
 BEAM_CORE_INFILL = 0.40   # 后横梁中段纯 PETG 芯层填充率（2 圈实心壁 + 40% 芯，端头插指/台肩 100% 实心）
 
 

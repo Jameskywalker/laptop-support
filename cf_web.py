@@ -75,10 +75,10 @@ def _fiber_segments_for_layers(layer_polys, layer_is_cfc, z_indices, ds=1.4):
             pts = tr["pts"]
             if len(pts) < 3:
                 continue
-            p0 = pts
-            p1 = np.roll(pts, -1, axis=0)
-            arr = np.column_stack([p0[:, 0], p0[:, 1], np.full(len(pts), z),
-                                   p1[:, 0], p1[:, 1], np.full(len(pts), z)])
+            p0 = pts[:-1]
+            p1 = pts[1:]
+            arr = np.column_stack([p0[:, 0], p0[:, 1], np.full(len(p0), z),
+                                   p1[:, 0], p1[:, 1], np.full(len(p0), z)])
             segs.append(arr)
     if not segs:
         return dict(count=0, data="")
@@ -106,7 +106,7 @@ def _asm_matrices():
     def at_joint_mat(j):
         c, s = math.cos(math.radians(j["phi"])), math.sin(math.radians(j["phi"]))
         return mat_from_plane(
-            (0.0, j["x"] + P.BEAM_W / 2 * s, j["y"] - P.BEAM_W / 2 * c),
+            (0.0, j["x"] + CP.H_LINK_JOINT / 2.0 * s, j["y"] - CP.H_LINK_JOINT / 2.0 * c),
             (1, 0, 0),
             (0, -s, c),
         )

@@ -26,14 +26,19 @@ from shapely import affinity
 from shapely.geometry.polygon import orient
 import manifold3d as m3d
 import trimesh
-from build123d import (Compound, Face, Location, Plane, Vector, Wire,
-                       export_step, export_stl, extrude, mirror)
 
 import params as P
 import panel as PN
 import link3d as L3
 import cf_params as CP
 import cf_fiber as CF
+
+try:
+    from build123d import (Compound, Face, Location, Plane, Vector, Wire,
+                           export_step, export_stl, extrude, mirror)
+except ImportError:
+    Compound = Face = Location = Plane = Vector = Wire = None
+    export_step = export_stl = extrude = mirror = None
 
 OUT_DIR = f"{P.OUT_DIR}/cf/cad"
 
@@ -116,9 +121,10 @@ def _cfc_z_bands(layer_is_cfc, layer_h=CP.CFC_LH):
 # ======================= 1. 支撑参数化 CAD =======================
 def build_support_layers(scale=1.0):
     """
-    依据 support_cf.png 的各向异性桁架构造等厚 T_CF = 9.60 mm（30 层）夹芯支撑：
-      - 底/顶各 7 层 X-CCF 连续纤维面板（2.24 mm + 2.24 mm）+ 2 层纯塑封表面 + 中段 14 层 65% Gyroid 芯；
-      - 后部受压外斜撑加宽至 4.6 mm（配中跨防屈曲横撑），其余主杆 ≥ 3.6 mm 容纳完整双圈 CFC 闭环。
+    依据修正后（中段断开+头尾加载）support_cf.png 构造等厚 T_CF = 9.60 mm（40 层 × 0.24 mm）夹芯支撑：
+      - 对齐 FibreSeeker 3 实测双圈外墙 (0.84 mm) + 0.80 mm 纤维道宽：主承力外圈/顶底弦/后外斜撑 5.0–5.2 mm 容纳双圈螺旋碳纤，
+        内腹杆与中段凹槽弦 ≥ 3.8 mm 容纳单圈碳纤闭环（消除中段无效竖撑，保留前斜撑、后双立柱与防屈曲横撑）；
+      - 上下各 9 层 X-CCF（加 3 层纯塑封表面）+ 中段 16 层 65% 芯层。
     """
     dom_outer, _ = P.geometry(False)
     keepout = shapely.unary_union([CP.cf_joint_keepout(j, True) for j in P.JOINTS])
@@ -127,19 +133,19 @@ def build_support_layers(scale=1.0):
     void_mid = P.sn_rect(mid[0], mid[1], -gap, 0.0)
     allowed = dom_outer.difference(keepout).difference(void_mid)
 
-    w_chord = 3.65 * scale
-    w_mid = 3.6 * scale
-    w_strut = 3.6 * scale
-    w_rear_outer = 4.6 * scale
-    w_slot_diag = 3.4 * scale
+    w_chord = 5.0 * scale
+    w_mid = 3.8 * scale
+    w_strut = 4.3 * scale
+    w_rear_outer = 5.2 * scale
+    w_slot_diag = 3.8 * scale
 
-    lip = P.sn_rect(-3.6 * scale, 0.0, 0.0, P.LIP_H)
-    top_head = P.sn_rect(-3.6 * scale, mid[0] + 1.5, -w_chord, 0.0)
-    top_tail = P.sn_rect(mid[1] - 1.5, P.S_END, -4.3 * scale, 0.0)
+    lip = P.sn_rect(-5.0 * scale, 0.0, 0.0, P.LIP_H)
+    top_head = P.sn_rect(-5.0 * scale, mid[0] + 1.5, -w_chord, 0.0)
+    top_tail = P.sn_rect(mid[1] - 1.5, P.S_END, -5.0 * scale, 0.0)
     top_mid = P.sn_rect(mid[0] - 2.0, mid[1] + 2.0, -(gap + w_mid), -gap)
 
-    foot_f = box(0.0, 0.0, P.FOOT_LEN, 3.6 * scale)
-    foot_r = box(P.X_MAX - P.FOOT_LEN, 0.0, P.X_MAX, 4.0 * scale)
+    foot_f = box(0.0, 0.0, P.FOOT_LEN, 4.5 * scale)
+    foot_r = box(P.X_MAX - P.FOOT_LEN, 0.0, P.X_MAX, 5.0 * scale)
     bot_chord = box(0.0, 0.0, P.X_MAX, w_chord)
 
     clamps = shapely.unary_union([CP.cf_joint_clamps(j) for j in P.JOINTS])
@@ -149,33 +155,33 @@ def build_support_layers(scale=1.0):
     front_j = [j for j in P.JOINTS if j["name"] == "front"][0]
     E_pt = np.array(P.sn2xy(P.S_END, 0.0), float)
 
-    p_front_foot = (14.0, 2.2)
-    p_front_bot = (104.0, 2.0)
-    p_front_slope = P.sn2xy(70.0, -2.5)
+    p_front_foot = (14.0, 2.5)
+    p_front_bot = (108.0, 2.5)
+    p_front_slope = P.sn2xy(66.0, -2.5)
     p_top_lower = (top_j["x"] - 14.0, top_j["y"] - 10.0)
     p_top_mid = (top_j["x"] - 8.0, top_j["y"] - 9.0)
     p_rear_left = (rear_j["x"] - 16.0, rear_j["y"] + 9.0)
     p_rear_right = (rear_j["x"] + 16.0, rear_j["y"] + 9.0)
     p_rear_peak = (float(E_pt[0]) - 2.0, float(E_pt[1]) - 5.0)
-    p_rear_foot_top = (P.X_MAX - 7.0, 2.2)
+    p_rear_foot_top = (P.X_MAX - 7.0, 2.5)
 
     bars = [
         bar(p_front_foot, (front_j["x"] - 14.0, front_j["y"] - 7.0), w_strut),
-        bar((2.5, 2.2), (5.0, float(P.sn2xy(0.0, P.LIP_H * 0.7)[1])), 3.6 * scale),
-        bar((front_j["x"] - 14.0, front_j["y"] - 8.0), (46.0, 2.0), w_strut),
-        bar(p_front_slope, p_front_bot, w_strut),
-        bar(p_front_bot, p_top_lower, w_chord),
-        bar(p_top_mid, p_rear_left, 3.8 * scale),
+        bar((2.5, 2.5), (5.0, float(P.sn2xy(0.0, P.LIP_H * 0.7)[1])), 4.0 * scale),
+        bar((front_j["x"] - 14.0, front_j["y"] - 8.0), (46.0, 2.5), w_strut),
+        bar(p_front_slope, p_front_bot, 4.0 * scale),
+        bar(p_front_bot, p_top_lower, 4.4 * scale),
+        bar(p_top_mid, p_rear_left, 4.2 * scale),
         bar(p_rear_peak, p_rear_right, w_rear_outer),
         bar(p_rear_right, p_rear_foot_top, w_rear_outer),
-        bar((186.0, 62.0), (214.0, 78.0), 3.6 * scale),
-        bar((rear_j["x"] - 16.0, 2.0), p_rear_left, w_strut),
-        bar((rear_j["x"] + 16.0, 2.0), p_rear_right, w_strut),
-        bar((rear_j["x"] - 16.0, rear_j["y"] + 9.0), (rear_j["x"] + 16.0, 2.0), w_slot_diag),
+        bar((186.0, 62.0), (214.0, 78.0), 3.8 * scale),
+        bar((rear_j["x"] - 16.0, 2.5), p_rear_left, w_strut),
+        bar((rear_j["x"] + 16.0, 2.5), p_rear_right, w_strut),
+        bar((rear_j["x"] - 16.0, rear_j["y"] + 9.0), (rear_j["x"] + 16.0, 2.5), w_slot_diag),
     ]
 
     skel = shapely.unary_union([lip, top_head, top_tail, top_mid, foot_f, foot_r, bot_chord] + bars)
-    skel_fillet = fillet_2d(skel, r_in=2.2, r_out=0.4)
+    skel_fillet = fillet_2d(skel, r_in=2.4, r_out=0.4)
     raw = shapely.unary_union([skel_fillet, lip, top_head, top_tail, foot_f, foot_r, clamps])
     poly = raw.intersection(allowed).buffer(0)
     polys = _polys(poly)
@@ -198,35 +204,34 @@ def build_support_layers(scale=1.0):
 # ======================= 2. 面板参数化 CAD =======================
 def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF):
     """
-    构造面板 CAD（打印坐标）：
-      - 端头插指 + 台肩区（|X| >= HALF_CF - 3.0）：高 16.0 mm（50 层）
-      - 跨中桁架主体（|X| <= HALF_CF）：等高平顶 H_mid（16 层 = 5.12 mm）
+    构造面板 CAD（打印坐标，0.24 mm 层高）：
+      - 端头插指 + 台肩区（|X| >= HALF_CF - 3.0）：高 15.84 mm（66 层）
+      - 跨中桁架主体（|X| <= HALF_CF）：等高平顶 H_mid = 5.28 mm（22 层）
+      - 主纵梁与 X 斜撑宽 5.0 mm（容纳双圈 0.80 mm 螺旋碳纤），端竖向连接肋 ≥ 4.0 mm。
     """
     HALF = CP.HALF_CF
     yc = 0.5 * (PN.VC[0] + PN.VC[1]) - PN.V0  # 66.97 mm
-    dy_outer = yc + P.BEAM_H / 2 - 2.0       # 84.97 mm：外横梁贴近台肩外缘
-    dy_fing_in = yc - P.FING_IN              # 55.87 mm：内插指内侧面
+    dy_outer = yc + P.BEAM_H / 2 - 2.5       # 84.47 mm：5.0 mm 外梁边缘贴齐台肩外缘
+    dy_fing_in = yc - P.FING_IN              # 55.87 mm
 
-    w_rail = 3.6 * scale
-    w_x = 3.65 * scale
+    w_rail = 5.0 * scale
+    w_x = 5.0 * scale
 
-    # 第一象限相对中心 (0, yc) 的双圈 CFC 闭环骨架：上下外纵梁 + 侧边竖向拉条 + 深腹 X 斜撑
     q_mid = (
         bar((0.0, dy_outer), (HALF, dy_outer), w_rail)
-        .union(bar((0.0, 0.0), (HALF - 2.2, dy_fing_in - 2.0), w_x))
-        .union(bar((HALF - 2.2, 0.0), (HALF - 2.2, dy_outer), 3.6 * scale))
-        .union(box(HALF - 4.0, dy_fing_in - 6.0, HALF, yc + P.BEAM_H / 2))
+        .union(bar((0.0, 0.0), (HALF - 2.4, dy_fing_in - 2.0), w_x))
+        .union(bar((HALF - 2.5, 0.0), (HALF - 2.5, dy_outer), 4.9 * scale))
+        .union(box(HALF - 4.5, dy_fing_in - 6.0, HALF, yc + P.BEAM_H / 2))
     )
     mid_2d = fillet_2d(quad_mirror(affinity.translate(q_mid, 0.0, yc), 0.0, yc), r_in=4.5, r_out=0.5)
 
-    # 精确端头插指 + 3 mm 台肩（高 16.0 mm）
+    # 精确端头插指 + 3 mm 台肩（高 15.84 mm）
     parts, cuts = [], []
     for vc in PN.VC:
         for sx in (1, -1):
             p_, c_ = CP.cf_clip_end(sx, HALF, vc - PN.V0)
             parts += p_
             cuts += c_
-    # 台肩条（|X| ∈ [HALF - 3.0, HALF]）
     shoulders = []
     for vc in PN.VC:
         y_c = vc - PN.V0
@@ -236,7 +241,6 @@ def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF):
             shoulders.append(b_sh.difference(box(x0 - 0.1, y_c - P.FING_IN, x1 + 0.1, y_c + P.FING_IN)))
     end_2d = shapely.unary_union(parts + shoulders).difference(shapely.unary_union(cuts)).buffer(0)
 
-    # 裁剪跨中到 |X| <= HALF 且清除插指内侧留空区（两指之间离支撑内侧面 0.5 mm 退让）
     rec_cut = shapely.unary_union([
         box(-HALF, y_c - P.FING_IN, -HALF + 0.5, y_c + P.FING_IN) for y_c in [vc - PN.V0 for vc in PN.VC]
     ] + [
@@ -253,11 +257,11 @@ def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF):
     full_low = mid_clean.union(end_2d).buffer(0)
     full_high = end_2d
 
-    nl_tot = int(round(CP.H_LINK_JOINT / CP.CFC_LH))   # 50
-    nl_mid = int(round(H_mid / CP.CFC_LH))             # 16
+    nl_tot = int(round(CP.H_LINK_JOINT / CP.CFC_LH))   # 66
+    nl_mid = int(round(H_mid / CP.CFC_LH))             # 22
     layer_polys = [full_low if k < nl_mid else full_high for k in range(nl_tot)]
 
-    # 夹芯层分配：底 1 层 cap + 4 层 CFC + 中间实心 PETG + 跨中顶 4 层 CFC + 端头顶 4 层 CFC
+    # 夹芯层分配：底 2 层 cap + 6 层 CFC + 中间芯层 + 跨中顶 6 层 CFC + 端头顶 6 层 CFC
     is_cfc = np.zeros(nl_tot, dtype=bool)
     is_cfc[CP.PANEL_CFC_CAP : CP.PANEL_CFC_CAP + CP.PANEL_CFC_SKIN] = True
     is_cfc[nl_mid - CP.PANEL_CFC_CAP - CP.PANEL_CFC_SKIN : nl_mid - CP.PANEL_CFC_CAP] = True
@@ -272,23 +276,24 @@ def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF):
 # ======================= 3. 后横梁参数化 CAD =======================
 def build_beam_layers(scale=1.0, H_mid=CP.H_BEAM_CF):
     """
-    构造后横梁 CAD（打印坐标，中心 (0, 0)）：
-      - 两端插指 + 台肩区：高 16.0 mm（50 层）
-      - 跨中主体（|X| <= HALF_CF）：等高平顶 H_mid（16 层 = 5.12 mm），并在端头内侧 |X| ∈ [90, HALF_CF] 加设 10.24 mm 过渡台阶
+    依据对称接触优化 beam_cf.png 构造后横梁 CAD（打印坐标，0.24 mm 层高）：
+      - 两侧直通纵肋宽 5.0 mm（容纳双圈 0.80 mm 螺旋碳纤贯穿两端）+ 2 组对称 3.8 mm X 形腹板桁架；
+      - 跨中主体高 H_mid = 7.68 mm（32 层），端头内侧 |X| ∈ [94, HALF_CF] 加设 11.52 mm（48 层）过渡台阶降低扭转应力集中，
+        插指 + 台肩区高 15.84 mm（66 层）。
     """
     HALF = CP.HALF_CF
-    w_rib = 3.7 * scale
-    w_diag = 3.0 * scale
+    w_rib = 5.0 * scale
+    w_diag = 4.4 * scale
 
     y_rib = 17.5
     q_mid = (
         bar((0.0, y_rib), (HALF, y_rib), w_rib)
-        .union(bar((HALF - 2.2, 0.0), (HALF - 2.2, y_rib), w_rib))
-        .union(bar((0.0, 0.0), (50.0, y_rib), w_diag))
-        .union(bar((HALF - 2.2, 0.0), (50.0, y_rib), w_diag))
-        .union(box(HALF - 4.0, P.FING_IN, HALF, P.BEAM_H / 2))
+        .union(bar((HALF - 2.5, 0.0), (HALF - 2.5, y_rib), 4.9 * scale))
+        .union(bar((16.0, 0.0), (76.0, y_rib), w_diag))
+        .union(bar((16.0, y_rib), (76.0, 0.0), w_diag))
+        .union(box(HALF - 4.5, P.FING_IN, HALF, P.BEAM_H / 2))
     )
-    mid_2d = fillet_2d(quad_mirror(q_mid, 0.0, 0.0), r_in=2.5, r_out=0.5)
+    mid_2d = fillet_2d(quad_mirror(q_mid, 0.0, 0.0), r_in=2.8, r_out=0.5)
 
     parts, cuts = [], []
     for sx in (1, -1):
@@ -307,24 +312,23 @@ def build_beam_layers(scale=1.0, H_mid=CP.H_BEAM_CF):
         box(HALF - 0.5, -P.FING_IN, HALF, P.FING_IN),
     ])
     mid_clean = mid_2d.intersection(box(-HALF, -30, HALF, 30)).difference(rec_cut).difference(shapely.unary_union(cuts)).buffer(0)
-    # 端头过渡台阶（|X| ∈ [90, HALF]，高 H_step = 10.24 mm = 32 层），降低竖向抗弯在 16->5.12 mm 处的应力集中
-    H_step = 10.24
-    step_zone = box(-HALF, -30, -96.0, 30).union(box(96.0, -30, HALF, 30))
+    H_step = 11.52   # 48 × 0.24 mm 过渡台阶
+    step_zone = box(-HALF, -30, -94.0, 30).union(box(94.0, -30, HALF, 30))
     step_2d = mid_clean.intersection(step_zone).union(end_2d).buffer(0)
 
     full_low = mid_clean.union(end_2d).buffer(0)
     full_step = step_2d
     full_high = end_2d
 
-    nl_tot = int(round(CP.H_LINK_JOINT / CP.CFC_LH))
-    nl_mid = int(round(H_mid / CP.CFC_LH))
-    nl_step = int(round(H_step / CP.CFC_LH))
+    nl_tot = int(round(CP.H_LINK_JOINT / CP.CFC_LH))   # 66
+    nl_mid = int(round(H_mid / CP.CFC_LH))             # 32
+    nl_step = int(round(H_step / CP.CFC_LH))           # 48
     layer_polys = [full_low if k < nl_mid else (full_step if k < nl_step else full_high) for k in range(nl_tot)]
 
     is_cfc = np.zeros(nl_tot, dtype=bool)
     is_cfc[CP.BEAM_CFC_CAP : CP.BEAM_CFC_CAP + CP.BEAM_CFC_SKIN] = True
     is_cfc[nl_mid - CP.BEAM_CFC_CAP - CP.BEAM_CFC_SKIN : nl_mid - CP.BEAM_CFC_CAP] = True
-    is_cfc[nl_step - 4 : nl_step - 1] = True
+    is_cfc[nl_step - 5 : nl_step - 1] = True
     is_cfc[nl_tot - CP.BEAM_CFC_CAP - CP.BEAM_CFC_SKIN : nl_tot - CP.BEAM_CFC_CAP] = True
 
     man_m3d = (_m3d_extrude(mid_clean, 0.0, H_mid)
@@ -437,7 +441,7 @@ def build_all(sup_scale=1.0, panel_scale=1.0, beam_scale=1.0,
     def at_joint_b(part_b, j):
         c, s = math.cos(math.radians(j["phi"])), math.sin(math.radians(j["phi"]))
         return part_b.moved(Location(Plane(
-            origin=(0, j["x"] + P.BEAM_W / 2 * s, j["y"] - P.BEAM_W / 2 * c),
+            origin=(0, j["x"] + CP.H_LINK_JOINT / 2.0 * s, j["y"] - CP.H_LINK_JOINT / 2.0 * c),
             x_dir=(1, 0, 0), z_dir=(0, -s, c),
         )))
 
@@ -550,12 +554,14 @@ def main():
     ap.add_argument("--H-beam", type=float, default=CP.H_BEAM_CF)
     ap.add_argument("--n-loops", type=int, default=2)
     ap.add_argument("--verify", action="store_true", help="构建后自动运行全套 3D 正交各向异性 FEA + 屈曲 + 接触复核")
+    ap.add_argument("--verify-only", action="store_true", help="直接读取 cad_layers.pkl 运行 3D FEA 复核（无需 build123d）")
     args = ap.parse_args()
 
-    build_all(sup_scale=args.sup_scale, panel_scale=args.panel_scale, beam_scale=args.beam_scale,
-              H_panel=args.H_panel, H_beam=args.H_beam, n_loops=args.n_loops)
+    if not args.verify_only:
+        build_all(sup_scale=args.sup_scale, panel_scale=args.panel_scale, beam_scale=args.beam_scale,
+                  H_panel=args.H_panel, H_beam=args.H_beam, n_loops=args.n_loops)
 
-    if args.verify:
+    if args.verify or args.verify_only:
         import pickle
         import cf_fea as FEA
         cad = pickle.load(open(f"{OUT_DIR}/cad_layers.pkl", "rb"))

@@ -1122,7 +1122,7 @@ def verify_link_cf(part, layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
     NZ = -(-NT // 16) * 16
     mult = 32
 
-    lay = L3.part_layout(part, H=H_full, width=50.0 if part == "beam" else None)
+    lay = L3.part_layout(part, H=max(P.BEAM_W, H_full), width=50.0 if part == "beam" else None)
     VC, VLEN, V0, joints = lay["VC"], lay["VLEN"], lay["V0"], lay["joints"]
     HALF, L = CP.HALF_CF, CP.L_CF
     UE = 22.0
