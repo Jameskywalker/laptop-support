@@ -270,8 +270,8 @@ function fitToPreset(p) {
   if (minX > maxX) { minX = 50; minY = 50; maxX = 250; maxY = 250; }
   const rect = canvas.getBoundingClientRect();
   const pad = 48;
-  const sx = Math.max(10, (rect.width - pad * 2) / Math.max(10, maxX - minX));
-  const sy = Math.max(10, (rect.height - pad * 2) / Math.max(10, maxY - minY));
+  const sx = Math.max(0.5, (rect.width - pad * 2) / Math.max(10, maxX - minX));
+  const sy = Math.max(0.5, (rect.height - pad * 2) / Math.max(10, maxY - minY));
   cam.scale = Math.min(sx, sy);
   cam.cx = 0.5 * (minX + maxX);
   cam.cy = 0.5 * (minY + maxY);
@@ -625,7 +625,7 @@ window.addEventListener("resize", draw);
 function parseGcodeTextJS(name, text) {
   const rawLines = text.split(/\r?\n/);
   let curX = 0, curY = 0, curZ = 0;
-  let tool = "T0", pRole = 0, inPrime = true, cutActive = false, ironPending = false;
+  let tool = "T0", pRole = 0, inPrime = false, cutActive = false, ironPending = false;
   const layers = [], geoms = [], geomMap = new Map();
   let curLayer = null;
   const q = (v) => Math.min(65535, Math.max(0, Math.round(v * 100)));
@@ -654,16 +654,19 @@ function parseGcodeTextJS(name, text) {
 
   for (const l of rawLines) {
     if (l.includes("thumbnail begin")) break;
-    if (l.startsWith("; End priming")) inPrime = false;
+    if (l.startsWith("; Start priming")) inPrime = true;
+    else if (l.startsWith("; End priming")) { inPrime = false; ironPending = false; }
     else if (l.startsWith("; LAYER:")) {
       const m = l.match(/\[([^\]]+)\]/);
       const zv = m ? parseFloat(m[1]) : curZ;
+      ironPending = false;
       if (curLayer) finalizeLayer(curLayer);
       curLayer = { idx: layers.length + 1, z: +zv.toFixed(3), rawSegs: [], cuts: [], u_mm: 0, v_mm: 0, e_mm: 0, f_tracks: 0 };
-    } else if (l.startsWith("T0")) { tool = "T0"; cutActive = false; ironPending = false; }
+    } else if (l.startsWith("; MACROLAYER:") || l.startsWith("M400")) { ironPending = false; }
+    else if (l.startsWith("T0")) { tool = "T0"; cutActive = false; ironPending = false; }
     else if (l.startsWith("T1")) { tool = "T1"; cutActive = false; ironPending = false; }
     else if (l.startsWith("; Inset") || l.startsWith("; Skirt")) pRole = 0;
-    else if (l.startsWith("; Solid infill") || l.startsWith("; Cellular infill") || l.startsWith("; Bottom") || l.startsWith("; Top")) pRole = 1;
+    else if (l.startsWith("; Solid infill") || l.startsWith("; Cellular infill") || l.startsWith("; Bridge") || l.startsWith("; Bottom") || l.startsWith("; Top")) pRole = 1;
     else if (l.startsWith("; Debug: MovePolygon starts") && tool === "T0") {
       cutActive = false; ironPending = false;
       if (curLayer && !inPrime) curLayer.f_tracks += 1;
@@ -690,16 +693,15 @@ function parseGcodeTextJS(name, text) {
       if (curLayer && !inPrime) {
         const ds = Math.hypot(nx - curX, ny - curY);
         const isRestart = l.includes("Extrude restart");
-        if (l.startsWith("G1 ")) {
-          if (eV > 0) curLayer.e_mm += eV;
-          if (uV > 0 && !isRestart) curLayer.u_mm += uV;
-          if (vV > 0 && !isRestart) curLayer.v_mm += vV;
-        }
         if (ds > 1e-4) {
+          if ((l.startsWith("G1 ") || l.startsWith("G2 ") || l.startsWith("G3 ")) && eV > 0) curLayer.e_mm += eV;
+          if (l.startsWith("G1 ")) {
+            if (uV > 0 && !isRestart) curLayer.u_mm += uV;
+            if (vV > 0 && !isRestart) curLayer.v_mm += vV;
+          }
           if (l.startsWith("G0 ")) {
             const k = ironPending ? 4 : 5;
-            if (ironPending) ironPending = false;
-            if (Math.abs(nz - curZ) < 1e-4 && ds > 0.35) {
+            if (Math.abs(nz - curZ) < 1e-4 && ds > (ironPending ? 0.05 : 0.35)) {
               curLayer.rawSegs.push(k, q(curX), q(curY), q(nx), q(ny));
             }
           } else if (l.startsWith("G1 ")) {

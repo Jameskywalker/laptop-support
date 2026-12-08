@@ -12,8 +12,11 @@
   .venv/bin/python cf_fiber.py --selftest
 """
 import argparse
+import hashlib
+import math
 import numpy as np
 import shapely
+import shapely.prepared
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.polygon import orient
 from scipy.spatial import cKDTree
@@ -86,6 +89,24 @@ def _open_chain_tangents(pts):
     return np.arctan2(dp[:, 1], dp[:, 0])
 
 
+def _densify_open_polyline(pts, max_ds=0.35):
+    """在不改变拐角的前提下将过长的直线段线性插值加密至 <= max_ds，供 cKDTree 光栅化与曲率审计使用。"""
+    p = np.asarray(pts, dtype=np.float64)
+    if len(p) < 2:
+        return p
+    out = [p[0]]
+    for i in range(len(p) - 1):
+        d = float(np.hypot(p[i + 1, 0] - p[i, 0], p[i + 1, 1] - p[i, 1]))
+        if d > max_ds * 1.25:
+            n_sub = max(2, int(math.ceil(d / max_ds)))
+            ts = np.linspace(0.0, 1.0, n_sub + 1)[1:]
+            for t in ts:
+                out.append(p[i] + t * (p[i + 1] - p[i]))
+        else:
+            out.append(p[i + 1])
+    return np.asarray(out, dtype=np.float64)
+
+
 def extract_cfc_paths(poly, n_loops=2, fff_wall=None, cfc_w=None,
                       min_len=None, ds=0.5, interface_mask=None, use_spiral=True):
     """
@@ -112,7 +133,7 @@ def extract_cfc_paths(poly, n_loops=2, fff_wall=None, cfc_w=None,
         dropped_cnt = len(sp["dropped"])
         dropped_len = float(sum(sp["dropped"]))
         for tr in sp["tracks"]:
-            pts = tr["pts"]
+            pts = _densify_open_polyline(tr["pts"], max_ds=max(0.25, min(0.45, ds)))
             if len(pts) < 4:
                 continue
             ang = _open_chain_tangents(pts)
@@ -148,6 +169,7 @@ def extract_cfc_paths(poly, n_loops=2, fff_wall=None, cfc_w=None,
             cfc_area_mm2=round(cfc_area, 2),
             min_r_body=round(float(min_r_body), 2) if np.isfinite(min_r_body) else None,
             min_r_hole=round(float(min_r_hole), 2) if np.isfinite(min_r_hole) else None,
+            channel_poly=sp["channel_poly"],
         )
 
     for k in range(n_loops):
@@ -214,8 +236,112 @@ def _dense_ring_pts(coords, ds=0.35):
     return pts
 
 
+def _fillet_polyline_corners(pts, r_fillet=1.5, angle_deg_thresh=20.0, ds_arc=0.35, closed=False):
+    """将多段线/闭合环上的急转折角替换为切向圆角弧（r_fillet），保留长直边以便全速走线。"""
+    raw = np.asarray(pts, dtype=np.float64)
+    if len(raw) < (4 if closed else 3):
+        return raw
+    if closed:
+        ring = raw[:-1] if np.hypot(raw[0, 0] - raw[-1, 0], raw[0, 1] - raw[-1, 1]) < 1e-6 else raw
+        ls = LineString(np.vstack([ring, ring[0:1]])).simplify(0.015, preserve_topology=False)
+        arr = np.asarray(ls.coords, dtype=np.float64)
+        if len(arr) >= 4 and np.hypot(arr[0, 0] - arr[-1, 0], arr[0, 1] - arr[-1, 1]) < 1e-6:
+            arr = arr[:-1]
+        if len(arr) < 3:
+            return ring
+    else:
+        ls = LineString(raw).simplify(0.015, preserve_topology=False)
+        arr = np.asarray(ls.coords, dtype=np.float64)
+        if len(arr) < 3:
+            return raw
+
+    m = len(arr)
+    out = []
+    th_rad = math.radians(angle_deg_thresh)
+    indices = range(m) if closed else range(1, m - 1)
+    if not closed:
+        out.append(arr[0])
+
+    for i in indices:
+        p_prev = arr[(i - 1) % m]
+        p_cur = arr[i]
+        p_next = arr[(i + 1) % m]
+        v_in = p_cur - p_prev
+        v_out = p_next - p_cur
+        l_prev = float(np.hypot(v_in[0], v_in[1]))
+        l_next = float(np.hypot(v_out[0], v_out[1]))
+        if l_prev < 1e-5 or l_next < 1e-5:
+            continue
+        t_in = v_in / l_prev
+        t_out = v_out / l_next
+        dot = max(-1.0, min(1.0, float(np.dot(t_in, t_out))))
+        theta = math.acos(dot)
+        if th_rad < theta < math.pi - 1e-3:
+            tan_half = math.tan(0.5 * theta)
+            d_trim = min(r_fillet * tan_half, 0.42 * l_prev, 0.42 * l_next)
+            if d_trim > 0.08:
+                r_act = d_trim / tan_half
+                p_a = p_cur - d_trim * t_in
+                p_b = p_cur + d_trim * t_out
+                cz = float(t_in[0] * t_out[1] - t_in[1] * t_out[0])
+                n_in = np.array([-t_in[1], t_in[0]]) if cz > 0 else np.array([t_in[1], -t_in[0]])
+                c = p_a + r_act * n_in
+                a0 = math.atan2(p_a[1] - c[1], p_a[0] - c[0])
+                a1 = math.atan2(p_b[1] - c[1], p_b[0] - c[0])
+                da = a1 - a0
+                if cz > 0 and da <= 0:
+                    da += 2.0 * math.pi
+                elif cz < 0 and da >= 0:
+                    da -= 2.0 * math.pi
+                n_arc = max(3, int(math.ceil(r_act * abs(da) / ds_arc)) + 1)
+                for k in range(n_arc):
+                    a = a0 + da * (k / (n_arc - 1))
+                    out.append(np.array([c[0] + r_act * math.cos(a), c[1] + r_act * math.sin(a)], dtype=np.float64))
+                continue
+        out.append(p_cur)
+
+    if not closed:
+        out.append(arr[-1])
+    res = np.asarray(out, dtype=np.float64)
+    return res
+
+
+def _pull_nozzle_inside(pts, safe_poly, r_noz=0.60, max_iter=20):
+    """若段末端/转角前伸点 p + r_noz*t 逼近外墙（超出 safe_poly），向邻点弦中点收缩尖峰顶点直至喷嘴轨全在安全区内。"""
+    p = np.asarray(pts, dtype=np.float64).copy()
+    if len(p) < 3 or safe_poly is None or safe_poly.is_empty:
+        return p
+    prep_safe = shapely.prepared.prep(safe_poly)
+    for _ in range(max_iter):
+        moved = False
+        out = [p[0]]
+        n = len(p)
+        for i in range(1, n - 1):
+            v_in = p[i] - out[-1]
+            l_in = float(np.hypot(v_in[0], v_in[1]))
+            if l_in < 1e-4:
+                continue
+            t_in = v_in / l_in
+            v_out = p[i + 1] - p[i]
+            l_out = float(np.hypot(v_out[0], v_out[1]))
+            t_out = (v_out / l_out) if l_out > 1e-4 else t_in
+            tip_in = p[i] + r_noz * t_in
+            tip_out = p[i] + r_noz * t_out
+            if not (prep_safe.contains(Point(tip_in[0], tip_in[1])) and prep_safe.contains(Point(tip_out[0], tip_out[1]))):
+                mid = 0.5 * (out[-1] + p[i + 1])
+                out.append(p[i] + 0.65 * (mid - p[i]))
+                moved = True
+                continue
+            out.append(p[i])
+        out.append(p[-1])
+        p = np.asarray(LineString(out).simplify(0.015, preserve_topology=False).coords, dtype=np.float64)
+        if not moved or len(p) < 3:
+            break
+    return p
+
+
 def _pick_seam_index(pts):
-    """选择弯曲最小（最长直线段中点，或曲率半径最大处）的点作为起/落纤接缝索引。"""
+    """选择最长直线段起点后约 2 mm 处作为起/落纤接缝索引（保证首段 6.6 mm 锚定与张紧落在直边内）。"""
     n = len(pts)
     p_prev = np.roll(pts, 2, axis=0)
     p_next = np.roll(pts, -2, axis=0)
@@ -225,13 +351,34 @@ def _pick_seam_index(pts):
     l2 = np.hypot(v2[:, 0], v2[:, 1])
     cross = np.abs(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0])
     curv = cross / np.maximum(l1 * l2 * (l1 + l2), 1e-9)
-    # 平滑局部曲率并优先选靠近上边/直线段中点（与 Rocket Slicer 一致避开尖角）
+
+    flat = curv < 2e-3
+    if np.any(flat) and not np.all(flat):
+        dbl = np.concatenate([flat, flat])
+        step_ds = float(np.median(np.hypot(np.diff(pts[:, 0], append=pts[0, 0]),
+                                           np.diff(pts[:, 1], append=pts[0, 1]))))
+        best_start, best_len = 0, 0
+        cur_start = None
+        for i, fl in enumerate(dbl):
+            if fl and cur_start is None:
+                cur_start = i
+            elif not fl and cur_start is not None:
+                if cur_start < n:
+                    run_len = min(i - cur_start, n)
+                    if run_len > best_len:
+                        best_len = run_len
+                        best_start = cur_start
+                cur_start = None
+        if cur_start is not None and cur_start < n:
+            run_len = min(len(dbl) - cur_start, n)
+            if run_len > best_len:
+                best_len = run_len
+                best_start = cur_start
+        if best_len > 0:
+            inset = min(max(1, int(round(2.0 / max(step_ds, 0.1)))), max(1, best_len // 5))
+            return int((best_start + inset) % n)
+
     idx_flat = int(np.argmin(curv))
-    flat_mask = curv <= max(float(np.min(curv)) * 2.0, 1e-4)
-    if np.any(flat_mask):
-        # 在最平直点里选 Y 最大偏右附近，尽量远离圆角过渡
-        cand = np.flatnonzero(flat_mask)
-        idx_flat = int(cand[np.argmax(pts[cand, 1] + 0.1 * pts[cand, 0])])
     return idx_flat
 
 
@@ -259,19 +406,24 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
         k_rings = []
         for p in _polys(eroded):
             p = orient(p, 1.0)
-            pts_ext = _dense_ring_pts(p.exterior.coords, ds=ds_curve)
+            ext_f = _fillet_polyline_corners(p.exterior.coords, r_fillet=1.5, angle_deg_thresh=20.0, ds_arc=ds_curve, closed=True)
+            pts_ext = _dense_ring_pts(ext_f, ds=ds_curve)
             if pts_ext is not None:
                 k_rings.append(dict(pts=pts_ext, is_hole=False, ls=LineString(np.vstack([pts_ext, pts_ext[0:1]]))))
             for hole in p.interiors:
                 # 内孔保持顺时针（从内孔边缘向外扩张的同心环）
                 h_coords = list(hole.coords)[::-1] if Polygon(hole).exterior.is_ccw else list(hole.coords)
-                pts_h = _dense_ring_pts(h_coords, ds=ds_curve)
+                h_f = _fillet_polyline_corners(h_coords, r_fillet=1.5, angle_deg_thresh=20.0, ds_arc=ds_curve, closed=True)
+                pts_h = _dense_ring_pts(h_f, ds=ds_curve)
                 if pts_h is not None:
                     k_rings.append(dict(pts=pts_h, is_hole=True, ls=LineString(np.vstack([pts_h, pts_h[0:1]]))))
         rings_by_loop.append(k_rings)
 
     if not rings_by_loop or not rings_by_loop[0]:
-        return dict(tracks=[], channel_poly=Polygon(), dropped=[], total_len_mm=0.0)
+        return dict(tracks=[], channel_poly=Polygon(), nozzle_poly=Polygon(), dropped=[], total_len_mm=0.0)
+
+    r_noz = float(spec["nozzle_contact_r"])
+    safe_outer = poly.buffer(-(1.5 * spec["fff_wall_w"] + 0.28), join_style=1, quad_segs=24)
 
     # 将 k >= 1 的环按同性质（外/孔）且中心线间距 ≈ cfc_w 配对到 k = 0 家族
     families = [[r] for r in rings_by_loop[0]]
@@ -300,6 +452,7 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
     tracks = []
     dropped = []
     chan_polys = []
+    noz_segs = []
 
     for fam in families:
         # 从最外环 r0 开始拼接：r0[seam0..end] -> r1[entry..seam1..end] -> ... -> 回到首点前短停留闭合
@@ -346,7 +499,10 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
                 cur_end = rm_seq[-1]
             seq = np.vstack(pts_list)
 
-        # 去重零长度相邻点
+        # 平滑螺旋斜渡尖角并内缩逼近外墙的喷嘴前伸顶点，然后去重零长度相邻点
+        seq = _fillet_polyline_corners(seq, r_fillet=1.5, angle_deg_thresh=20.0, ds_arc=ds_curve, closed=False)
+        if safe_outer is not None and not safe_outer.is_empty:
+            seq = _pull_nozzle_inside(seq, safe_outer, r_noz=r_noz, max_iter=20)
         keep = [0]
         for idx_p in range(1, len(seq)):
             if np.hypot(seq[idx_p, 0] - seq[keep[-1], 0], seq[idx_p, 1] - seq[keep[-1], 1]) > 1e-4:
@@ -358,6 +514,19 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
             dropped.append(round(tot_len, 2))
             continue
         chan_polys.append(ls_seq.buffer(0.5 * cfc_w, cap_style=1, join_style=1))
+        diffs_s = np.diff(seq, axis=0)
+        lens_s = np.hypot(diffs_s[:, 0], diffs_s[:, 1])
+        prev_n_end = None
+        for idx_s in range(len(lens_s)):
+            if lens_s[idx_s] <= 1e-5:
+                continue
+            t_s = diffs_s[idx_s] / lens_s[idx_s]
+            np0 = seq[idx_s] + r_noz * t_s
+            np1 = seq[idx_s + 1] + r_noz * t_s
+            if prev_n_end is not None and np.hypot(np0[0] - prev_n_end[0], np0[1] - prev_n_end[1]) > 0.02:
+                noz_segs.append(LineString([prev_n_end, np0]))
+            noz_segs.append(LineString([np0, np1]))
+            prev_n_end = np1
         tracks.append(dict(
             pts=seq,
             is_hole=bool(fam[0]["is_hole"]),
@@ -366,18 +535,24 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
         ))
 
     channel_poly = shapely.unary_union(chan_polys).buffer(0) if chan_polys else Polygon()
+    nozzle_poly = (
+        shapely.unary_union(noz_segs).buffer(0.26 + 0.5 * spec["fff_wall_w"], cap_style=1, join_style=1).buffer(0)
+        if noz_segs else Polygon()
+    )
     total_len_mm = round(float(sum(t["length"] for t in tracks)), 2)
     return dict(
         tracks=tracks,
         channel_poly=channel_poly,
+        nozzle_poly=nozzle_poly,
         dropped=dropped,
         total_len_mm=total_len_mm,
     )
 
 
 def _poly_key(p):
-    ps = _polys(p)
-    return (round(p.area, 4), tuple(round(x, 3) for x in p.bounds), len(ps), sum(len(g.interiors) for g in ps))
+    if p is None or p.is_empty:
+        return ("empty",)
+    return hashlib.blake2b(shapely.to_wkt(shapely.normalize(p), rounding_precision=4).encode("ascii"), digest_size=12).digest()
 
 
 def summarize_part_fibers(layer_polys, layer_is_cfc, layer_h=None, n_loops=2,
@@ -407,12 +582,13 @@ def summarize_part_fibers(layer_polys, layer_is_cfc, layer_h=None, n_loops=2,
         layer_vol = area * layer_h
         tot_vol_mm3 += layer_vol
         if is_cfc:
-            cfc_layer_count += 1
             key = _poly_key(poly)
             if key not in cache:
                 cache[key] = extract_cfc_paths(poly, n_loops=n_loops, fff_wall=fff_wall,
                                                cfc_w=cfc_w, interface_mask=interface_mask)
             info = cache[key]
+            if info["tracks"]:
+                cfc_layer_count += 1
             tot_cfc_len_mm += info["total_len_mm"]
             cfc_vol = min(layer_vol, info["cfc_area_mm2"] * layer_h)
             tot_cfc_vol_mm3 += cfc_vol
@@ -426,8 +602,8 @@ def summarize_part_fibers(layer_polys, layer_is_cfc, layer_h=None, n_loops=2,
             if core_infill >= 0.999:
                 tot_petg_vol_mm3 += layer_vol
             else:
-                # 若使用稀疏芯层：外 2 圈 FFF 墙为实心，内部芯按 core_infill 折算
-                core = poly.buffer(-2.0 * fff_wall)
+                # 若使用稀疏芯层：外 FFF 墙 (fff_wall=0.84 mm) 为实心，内部芯按 core_infill 折算
+                core = poly.buffer(-fff_wall)
                 core_area = float(core.area) if not core.is_empty else 0.0
                 wall_area = max(0.0, area - core_area)
                 tot_petg_vol_mm3 += (wall_area + core_infill * core_area) * layer_h
@@ -487,23 +663,23 @@ def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
     gp = np.zeros((nx, ny), dtype=np.float64)
     theta = np.zeros((nx, ny), dtype=np.float64)
 
-    if not is_cfc:
+    def _sparse_petg():
         if core_infill >= 0.999:
-            gp = solid_frac
-        else:
-            core = poly.buffer(-2.0 * fff_wall)
-            if core.is_empty:
-                gp = solid_frac
-            else:
-                in_core = shapely.contains_xy(core, pts_sub[:, 0], pts_sub[:, 1]).reshape(nx, ss, ny, ss).mean(axis=(1, 3))
-                wall_f = np.maximum(0.0, solid_frac - in_core)
-                gp = wall_f + (core_infill ** 2) * in_core
-        return solid_frac, gp, gf, theta
+            return solid_frac.copy()
+        core = poly.buffer(-fff_wall)
+        if core.is_empty:
+            return solid_frac.copy()
+        in_core = shapely.contains_xy(core, pts_sub[:, 0], pts_sub[:, 1]).reshape(nx, ss, ny, ss).mean(axis=(1, 3))
+        wall_f = np.maximum(0.0, solid_frac - in_core)
+        return wall_f + (core_infill ** 2) * in_core
+
+    if not is_cfc:
+        return solid_frac, _sparse_petg(), gf, theta
 
     info = extract_cfc_paths(poly, n_loops=n_loops, fff_wall=fff_wall, cfc_w=cfc_w, ds=0.25)
     tracks = info["tracks"]
     if not tracks:
-        return solid_frac, solid_frac.copy(), gf, theta
+        return solid_frac, _sparse_petg(), gf, theta
 
     all_pts = np.vstack([t["pts"] for t in tracks])
     all_ang = np.concatenate([t["theta"] for t in tracks])
@@ -527,7 +703,21 @@ def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
 
     gf = gf_sub.reshape(nx, ss, ny, ss).mean(axis=(1, 3))
     gf = np.minimum(gf, solid_frac)
-    gp = np.maximum(0.0, solid_frac - gf)
+    if core_infill >= 0.999:
+        gp = np.maximum(0.0, solid_frac - gf)
+    else:
+        # 保留外墙 + 碳纤内挡墙全密实，内部非纤维芯区按 core_infill^2 折算
+        chan_poly = info.get("channel_poly", Polygon())
+        core_zone = poly.buffer(-fff_wall)
+        if chan_poly is not None and not chan_poly.is_empty:
+            core_zone = core_zone.difference(chan_poly.buffer(CP.FFF_LINE_W + 0.15, join_style=1))
+        if core_zone.is_empty:
+            gp = np.maximum(0.0, solid_frac - gf)
+        else:
+            in_sparse = shapely.contains_xy(core_zone, pts_sub[:, 0], pts_sub[:, 1]).reshape(nx, ss, ny, ss).mean(axis=(1, 3))
+            in_sparse = np.minimum(in_sparse, np.maximum(0.0, solid_frac - gf))
+            dense_petg = np.maximum(0.0, solid_frac - gf - in_sparse)
+            gp = dense_petg + (core_infill ** 2) * in_sparse
 
     # 体素纤维主导角由向列张量平均值还原：atan2(<sin 2θ>, <cos 2θ>) / 2
     c2m = c2_sub.reshape(nx, ss, ny, ss).mean(axis=(1, 3))

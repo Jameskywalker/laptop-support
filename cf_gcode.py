@@ -263,7 +263,9 @@ class FibreSeekerGCodeWriter:
         self.spec = dict(CP.ROCKET_SPEC if spec is None else spec)
         self.lines = []
         self.tool = None          # "T0" or "T1"
+        self.has_fiber = True
         self.t0_needs_v4 = True   # 切到 T0 后首条纤维须 V4 回补工具切换回抽
+        self.t1_toolchange_retracted = False
         self.x = 0.0
         self.y = 0.0
         self.z = 0.0
@@ -313,6 +315,9 @@ class FibreSeekerGCodeWriter:
         if self.tool == "T1":
             self._plastic_retract()
             self.emit(f"G1 F{sp['f_e_retract']} E-4.00000 ; Toolchange retract")
+            self.f_cur = int(round(sp["f_e_retract"]))
+            self.t1_toolchange_retracted = True
+            self.e_retracted = False
         self.emit("M400")
         self.emit(f"M104 S{sp['t_fiber']} T0")
         self.emit(f"M104 S{sp['t_plastic_wait']} T1")
@@ -348,8 +353,9 @@ class FibreSeekerGCodeWriter:
             self.emit(f"G1 F{sp['f_v_retract']} V-4 ; Retract")
         self.emit("M400")
         self.emit(f"M104 S{sp['t_plastic']} T1")
-        self.emit(f"M104 S{sp['t_fiber_wait']} T0")
-        self.emit("M106 P2 S255")
+        if self.has_fiber:
+            self.emit(f"M104 S{sp['t_fiber_wait']} T0")
+            self.emit("M106 P2 S255")
         z_safe = max(self.z, z_cur) + sp["z_lift_toolchange"]
         self._travel(z=z_safe, f=sp["f_z"])
         self.emit("T1 ; switch extruder type to:PLASTIC")
@@ -357,7 +363,8 @@ class FibreSeekerGCodeWriter:
         self.emit(f"M109 S{sp['t_plastic']} T1")
         self.emit("CLEAN_NOZZLE")
         self.emit("MOVE_OUT_BRUSH_STATION")
-        self.emit("M106 P2 S0")
+        if self.has_fiber:
+            self.emit("M106 P2 S0")
         self.emit("M106 P1 S255")
         self.emit("; End change extruder ")
         if first_layer:
@@ -370,6 +377,7 @@ class FibreSeekerGCodeWriter:
 
     def write_header(self, total_layers, prime_bbox_min_y, with_fiber_prime=True):
         sp = self.spec
+        self.has_fiber = bool(with_fiber_prime)
         self.emit("; Generated with cf_gcode.py (FibreSeeker 3 Native CFC Synthesizer)")
         self.emit("; Printer Processor Type: SK3")
         self.emit(f"; LAYER_COUNT: {total_layers}")
@@ -394,6 +402,8 @@ class FibreSeekerGCodeWriter:
         self.emit(f"M190 S{sp['t_bed']} ")
         self.emit("M191 S0 ")
         if not with_fiber_prime:
+            self.emit("M106 P3 S0")
+            self.emit("M106 P5 S255")
             self.emit("; Pure plastic plate")
             return
         self.switch_to_t0(0.20, initial=True)
@@ -439,10 +449,10 @@ class FibreSeekerGCodeWriter:
 
         self.emit("; Debug: MovePolygon starts ")
         self.emit("G90")
-        if is_prime:
-            self._travel(z=z + sp["z_hop_fiber"], f=sp["f_z"])
+        z_safe_hop = max(self.z, z + sp["z_hop_fiber"])
+        self._travel(z=z_safe_hop, f=sp["f_z"])
         self._travel(x=p_pre[0], y=p_pre[1], f=sp["f_travel"])
-        if not is_prime:
+        if abs(self.z - (z + sp["z_hop_fiber"])) > 1e-4:
             self._travel(z=z + sp["z_hop_fiber"], f=sp["f_z"])
         self.emit(f"G1 F{sp['f_u_restart']} U{int(round(sp['fiber_restart_len']))} ; Extrude restart")
         self.f_cur = int(round(sp["f_u_restart"]))
@@ -461,6 +471,7 @@ class FibreSeekerGCodeWriter:
         cut_done = False
         s_jump_target = s_cut + sp["post_cut_micro_advance"]
         prev_nozzle_end = p_start
+        nozzle_pts = [p_start.copy()]
 
         for q0, q1, s0, s1, tang, is_c in sub:
             ds = s1 - s0
@@ -480,14 +491,16 @@ class FibreSeekerGCodeWriter:
                 p_jump = q0 + r_nozzle * tang + sp["post_cut_micro_advance"] * tang
                 self._travel(x=p_jump[0], y=p_jump[1], f=sp["f_fiber_curve"])
                 prev_nozzle_end = p_jump
+                nozzle_pts.append(p_jump.copy())
                 cut_done = True
             if cut_done and s1 <= s_jump_target + 1e-5:
                 continue
 
             np0 = q0 + r_nozzle * tang
             np1 = q1 + r_nozzle * tang
-            if np.hypot(np0[0] - prev_nozzle_end[0], np0[1] - prev_nozzle_end[1]) > 0.005:
+            if np.hypot(np0[0] - prev_nozzle_end[0], np0[1] - prev_nozzle_end[1]) > 0.02:
                 self._travel(x=np0[0], y=np0[1], f=sp["f_fiber_curve"])
+                nozzle_pts.append(np0.copy())
 
             if not cut_done:
                 if sm <= s_ten_start:
@@ -520,17 +533,28 @@ class FibreSeekerGCodeWriter:
                     self.f_cur = f_use
                 self.emit(f"G1 X{np1[0]:.3f} Y{np1[1]:.3f} V{v_val:.5f}{f_str}")
             prev_nozzle_end = np1
+            nozzle_pts.append(np1.copy())
 
         assert cut_done, "纤维轨道未触发 M2800 切刀！"
         self.emit("; Cutting completed.")
         self.emit(f"G1 F{sp['f_v_retract']} V-1 ; Retract")
         self.f_cur = int(round(sp["f_v_retract"]))
-        # 终点沿闭环或切向无挤出熨平 iron_len (7.4 mm)，并夹限在热床安全区内
-        t_end = sub[-1][4]
-        p_iron = prev_nozzle_end + sp["iron_len"] * t_end
-        p_iron[0] = min(max(p_iron[0], 6.0), 299.0)
-        p_iron[1] = min(max(p_iron[1], 6.0), 299.0)
-        self._travel(x=p_iron[0], y=p_iron[1], f=sp["f_fiber_iron"])
+        # 终点沿已铺放纤维尾端轨迹回退熨平 iron_len (7.4 mm)，绝不越界或撞墙
+        rem = float(sp["iron_len"])
+        cur_iron = nozzle_pts[-1]
+        for k in range(len(nozzle_pts) - 2, -1, -1):
+            nxt_pt = nozzle_pts[k]
+            seg_d = float(np.hypot(nxt_pt[0] - cur_iron[0], nxt_pt[1] - cur_iron[1]))
+            if seg_d < 1e-5:
+                continue
+            if seg_d >= rem - 1e-5:
+                p_fin = cur_iron + (rem / seg_d) * (nxt_pt - cur_iron)
+                self._travel(x=p_fin[0], y=p_fin[1], f=sp["f_fiber_iron"])
+                rem = 0.0
+                break
+            self._travel(x=nxt_pt[0], y=nxt_pt[1], f=sp["f_fiber_iron"])
+            cur_iron = nxt_pt
+            rem -= seg_d
         self.f_cur = sp["f_fiber_iron"]
 
     def _emit_plastic_chain(self, pts, z, e_per_mm, f_print, closed=False):
@@ -553,7 +577,13 @@ class FibreSeekerGCodeWriter:
                     self._travel(z=z, f=sp["f_z"], cmd="G0")
             elif z_diff:
                 self._travel(z=z, f=sp["f_z"], cmd="G0")
-        self._plastic_unretract()
+        if self.t1_toolchange_retracted and self.tool == "T1":
+            self.emit(f"G1 F{sp['f_e_retract']} E5.00000 ; Extrude restart")
+            self.f_cur = int(round(sp["f_e_retract"]))
+            self.t1_toolchange_retracted = False
+            self.e_retracted = False
+        else:
+            self._plastic_unretract()
 
         seq = np.vstack([p, p[0:1]]) if (closed and np.hypot(p[0, 0] - p[-1, 0], p[0, 1] - p[-1, 1]) > 1e-5) else p
         last_pt = seq[0]
@@ -573,7 +603,8 @@ class FibreSeekerGCodeWriter:
         self.x, self.y, self.z = float(last_pt[0]), float(last_pt[1]), float(z)
 
     def write_layer(self, layer_idx, z_top, lh, poly, is_cfc=False, is_solid_skin=False,
-                    core_infill=0.20, infill_angle=45.0, n_loops=2, is_first_fiber=False):
+                    core_infill=0.20, infill_angle=45.0, n_loops=2, is_first_fiber=False,
+                    solid_mask=None, prev_is_sparse=False):
         sp = self.spec
         scale_h = lh / sp["lh"]
         self.emit(f"; MACROLAYER:{layer_idx} [{z_top:.2f}]")
@@ -583,13 +614,15 @@ class FibreSeekerGCodeWriter:
         # 切换到塑料头 T1 打印外壁与芯层
         self.switch_to_t1(z_top, first_layer=(layer_idx == 1))
         if layer_idx == 1:
-            # 绕件一圈 Skirt（离件 4.0 mm）
+            # 绕全部独立轮廓生成外围 Skirt（离件 4.0 mm，直接使用 0.20 mm 首层标定系数 e_skirt_per_mm）
             skirt_g = poly.buffer(4.0, join_style=1, quad_segs=16)
             self.emit("; Skirt start ")
             self.emit(f"; LINE_WIDTH: {sp['fff_skirt_w']:g}")
             self.emit(f"; ENTITY_LINE_HEIGHT: {lh:g}")
-            for lp in poly_loops_from_offset(skirt_g)[:1]:
-                self._emit_plastic_chain(lp, z_top, sp["e_skirt_per_mm"] * scale_h, 6000, closed=True)
+            for p_sk in _polys(skirt_g):
+                ext = np.asarray(orient(p_sk, 1.0).exterior.coords, dtype=np.float64)
+                if len(ext) >= 4:
+                    self._emit_plastic_chain(ext, z_top, sp["e_skirt_per_mm"], 6000, closed=True)
         elif layer_idx == 3:
             self.emit("M106 P3 S255")
             self.emit("M106 P5 S255")
@@ -599,8 +632,8 @@ class FibreSeekerGCodeWriter:
         e_inf = sp["e_infill_per_mm"] * scale_h
 
         # 几何路径与填充缓存（支撑/面板/横梁大量连续同层几何共用，大幅加速切片）
-        ckey = (CF._poly_key(poly), bool(is_cfc), bool(is_solid_skin), round(float(core_infill), 3),
-                round(float(infill_angle) % 180.0, 1), int(n_loops))
+        ckey = (CF._poly_key(poly), CF._poly_key(solid_mask), bool(is_cfc), bool(is_solid_skin),
+                round(float(core_infill), 3), round(float(infill_angle) % 180.0, 1), int(n_loops))
         if ckey not in self._geom_cache:
             w_off0 = 0.5 * sp["fff_wall_w"]
             w_off1 = 1.5 * sp["fff_wall_w"]
@@ -615,19 +648,34 @@ class FibreSeekerGCodeWriter:
                                                     min_track_len=sp["min_track_len"])
                 core_zone = poly.buffer(-sp["outer_walls"] * sp["fff_wall_w"], join_style=1, quad_segs=24)
                 if not fiber_res["channel_poly"].is_empty:
-                    core_zone = core_zone.difference(fiber_res["channel_poly"].buffer(0.05, join_style=1))
+                    excl = fiber_res["channel_poly"].buffer(0.15, join_style=1)
+                    if fiber_res.get("nozzle_poly") is not None and not fiber_res["nozzle_poly"].is_empty:
+                        excl = excl.union(fiber_res["nozzle_poly"])
+                    core_zone = core_zone.difference(excl)
                 ret_wall_loops = poly_loops_from_offset(core_zone.buffer(-0.5 * sp["fff_wall_w"], join_style=1, quad_segs=16))
                 infill_region = core_zone.buffer(-sp["fff_wall_w"], join_style=1, quad_segs=16)
             else:
                 infill_region = poly.buffer(-sp["outer_walls"] * sp["fff_wall_w"], join_style=1, quad_segs=24)
+
+            solid_chains = []
+            sparse_chains = []
             if is_solid_skin:
-                inf_chains = rectilinear_infill(infill_region, sp["fff_solid_w"], angle_deg=infill_angle)
+                solid_chains = rectilinear_infill(infill_region, sp["fff_solid_w"], angle_deg=infill_angle)
             else:
                 step = sp["fff_infill_w"] / max(core_infill, 0.05)
-                inf_chains = rectilinear_infill(infill_region, step, angle_deg=infill_angle)
-            self._geom_cache[ckey] = (inner_wall_loops, outer_wall_loops, ret_wall_loops, inf_chains, fiber_res)
+                if solid_mask is not None and not solid_mask.is_empty and core_infill < 0.999:
+                    solid_part = infill_region.intersection(solid_mask)
+                    sparse_part = infill_region.difference(solid_mask)
+                    solid_chains = rectilinear_infill(solid_part, sp["fff_solid_w"], angle_deg=infill_angle)
+                    sparse_chains = rectilinear_infill(sparse_part, step, angle_deg=infill_angle)
+                elif core_infill >= 0.999:
+                    solid_chains = rectilinear_infill(infill_region, sp["fff_solid_w"], angle_deg=infill_angle)
+                else:
+                    sparse_chains = rectilinear_infill(infill_region, step, angle_deg=infill_angle)
+            self._geom_cache[ckey] = (inner_wall_loops, outer_wall_loops, ret_wall_loops,
+                                      solid_chains, sparse_chains, fiber_res)
 
-        inner_wall_loops, outer_wall_loops, ret_wall_loops, inf_chains, fiber_res = self._geom_cache[ckey]
+        inner_wall_loops, outer_wall_loops, ret_wall_loops, solid_chains, sparse_chains, fiber_res = self._geom_cache[ckey]
 
         self.emit("; Inset XP start ")
         self.emit("M204 S3000")
@@ -644,19 +692,26 @@ class FibreSeekerGCodeWriter:
         for lp in _order_loops_nn(outer_wall_loops, (self.x, self.y)):
             self._emit_plastic_chain(lp, z_top, e_wall, sp["f_wall_outer"], closed=True)
 
-        # 内部塑料填充（顶/底实心表皮 100%，芯层按 core_infill）
-        ordered_inf = _order_chains_nn(inf_chains, (self.x, self.y))
-        if is_solid_skin:
-            self.emit("; Solid infill start ")
+        # 内部塑料填充（顶/底/接口实心区 100%，稀疏芯上方封口启用桥接风扇与 50 mm/s 降速）
+        if solid_chains:
+            use_bridge = bool(is_solid_skin and prev_is_sparse)
+            f_sol = 3000 if use_bridge else sp["f_solid"]
+            if use_bridge:
+                self.emit("; Bridge / Top over sparse start ")
+                self.emit("M106 P1 S255")
+            else:
+                self.emit("; Solid infill start ")
             self.emit("M204 S5000")
             self.emit(f"; LINE_WIDTH: {sp['fff_solid_w']:g}")
-            for ch in ordered_inf:
-                self._emit_plastic_chain(ch, z_top, e_solid, sp["f_solid"], closed=False)
-        else:
+            for ch in _order_chains_nn(solid_chains, (self.x, self.y)):
+                self._emit_plastic_chain(ch, z_top, e_solid, f_sol, closed=False)
+            if use_bridge and layer_idx > 1:
+                self.emit("M106 P1 S51")
+        if sparse_chains:
             self.emit("; Cellular infill start ")
             self.emit("M204 S5000")
             self.emit(f"; LINE_WIDTH: {sp['fff_infill_w']:g}")
-            for ch in ordered_inf:
+            for ch in _order_chains_nn(sparse_chains, (self.x, self.y)):
                 self._emit_plastic_chain(ch, z_top, e_inf, sp["f_infill"], closed=False)
 
         # 切换至 T0 打印当前层的连续纤维轨
@@ -678,10 +733,13 @@ class FibreSeekerGCodeWriter:
         elif self.tool == "T0":
             self.emit(f"G1 F{sp['f_v_retract']} V-4 ; Retract")
         self.emit("M400")
+        self._travel(z=self.z + 5.0, f=sp["f_z"])
         self.emit("M104 S0 T1")
         self.emit("M104 S0 T0")
         self.emit("M106 P1 S0")
         self.emit("M106 P2 S0")
+        self.emit("M106 P3 S0")
+        self.emit("M106 P5 S0")
         self.emit("M140 S0 ")
         self.emit("M141 S0 ")
         self.emit("; Start printer end gcode")
@@ -724,6 +782,8 @@ def generate_gcode(layers, out_path, n_loops=2):
             is_cfc=l["is_cfc"], is_solid_skin=l["is_solid"],
             core_infill=l["core_infill"], infill_angle=l["angle"], n_loops=n_loops,
             is_first_fiber=l.get("is_first_fiber", False),
+            solid_mask=l.get("solid_mask"),
+            prev_is_sparse=l.get("prev_is_sparse", False),
         )
     w.write_footer()
     with open(out_path, "w", encoding="utf-8") as f:
@@ -731,20 +791,22 @@ def generate_gcode(layers, out_path, n_loops=2):
     return tot_tracks, len(w.lines)
 
 
-def _center_on_bed(polys):
-    """将零件多边形组外包框中心平移到 FibreSeeker 3 热床中心 (152.5, 152.5)。"""
+def _center_on_bed(polys, solid_mask=None):
+    """将零件多边形组（与实心接口掩膜）外包框中心平移到 FibreSeeker 3 热床中心 (152.5, 152.5)。"""
     sp = CP.ROCKET_SPEC
     cx_b, cy_b = sp["bed_center"]
     bxs = np.array([p.bounds for p in polys if p is not None and not p.is_empty])
     mnx, mny = float(bxs[:, 0].min()), float(bxs[:, 1].min())
     mxx, mxy = float(bxs[:, 2].max()), float(bxs[:, 3].max())
     dx, dy = cx_b - 0.5 * (mnx + mxx), cy_b - 0.5 * (mny + mxy)
-    return [orient(affinity.translate(p, dx, dy), 1.0) for p in polys]
+    polys_bed = [orient(affinity.translate(p, dx, dy), 1.0) for p in polys]
+    mask_bed = affinity.translate(solid_mask, dx, dy) if (solid_mask is not None and not solid_mask.is_empty) else None
+    return polys_bed, mask_bed
 
 
-def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap):
+def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap, solid_mask=None):
     sp = CP.ROCKET_SPEC
-    polys_bed = _center_on_bed(polys)
+    polys_bed, mask_bed = _center_on_bed(polys, solid_mask=solid_mask)
     n = len(polys_bed)
     areas = [float(p.area) for p in polys_bed]
     first_cfc_k = next((i for i, flg in enumerate(is_cfc_arr) if flg), None)
@@ -761,6 +823,7 @@ def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap):
         # 底层、顶层以及所有台阶露出表面保持实心封口
         exposed_top = any(k + m < n and areas[k + m] < areas[k] - 1.0 for m in range(1, n_cap + 1))
         is_solid = (k < n_cap) or (k >= n - n_cap) or exposed_top
+        prev_is_sparse = (k > 0) and (not out[-1]["is_solid"]) and (core_infill < 0.999)
         out.append(dict(
             idx=k + 1,
             z=z_cur,
@@ -771,6 +834,8 @@ def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap):
             core_infill=float(core_infill),
             angle=45.0 if ((k + 1) % 2 == 0) else 135.0,
             is_first_fiber=(k == first_cfc_k),
+            solid_mask=mask_bed,
+            prev_is_sparse=prev_is_sparse,
         ))
     return out
 
@@ -785,6 +850,10 @@ def build_stand_gcodes(cad_pkl="out/desk40/cf/cad/cad_layers.pkl", out_dir="out/
 
     sup_left_polys = cad["sup_layers"]
     sup_right_polys = [orient(affinity.scale(p, 1.0, -1.0, origin=(0.0, 0.0)), 1.0) for p in sup_left_polys]
+    sup_mask_l = cad.get("sup_solid_mask")
+    sup_mask_r = affinity.scale(sup_mask_l, 1.0, -1.0, origin=(0.0, 0.0)) if sup_mask_l is not None else None
+    pan_mask = cad.get("pan_solid_mask")
+    bm_mask = cad.get("bm_solid_mask")
 
     # 6 个 U 形卡子 (3×2 合盘，纯 PETG 5.0 mm = 21 层)
     clip_base = P.clip_outline()
@@ -794,10 +863,10 @@ def build_stand_gcodes(cad_pkl="out/desk40/cf/cad/cad_layers.pkl", out_dir="out/
     clip_layers = _layers_from_cad([clip_union] * 21, np.zeros(21, dtype=bool), core_infill=1.0, n_cap=21)
 
     jobs = [
-        ("support_cf_left", _layers_from_cad(sup_left_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP), True),
-        ("support_cf_right", _layers_from_cad(sup_right_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP), True),
-        ("panel_cf", _layers_from_cad(cad["pan_layers"], cad["pan_cfc"], CP.PANEL_CORE_INFILL, CP.PANEL_CFC_CAP), True),
-        ("beam_cf", _layers_from_cad(cad["bm_layers"], cad["bm_cfc"], CP.BEAM_CORE_INFILL, CP.BEAM_CFC_CAP), True),
+        ("support_cf_left", _layers_from_cad(sup_left_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP, sup_mask_l), True),
+        ("support_cf_right", _layers_from_cad(sup_right_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP, sup_mask_r), True),
+        ("panel_cf", _layers_from_cad(cad["pan_layers"], cad["pan_cfc"], CP.PANEL_CORE_INFILL, CP.PANEL_CFC_CAP, pan_mask), True),
+        ("beam_cf", _layers_from_cad(cad["bm_layers"], cad["bm_cfc"], CP.BEAM_CORE_INFILL, CP.BEAM_CFC_CAP, bm_mask), True),
         ("clip_cf_x6", clip_layers, False),
     ]
 
@@ -829,11 +898,17 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
     plastic_segs_by_z = {}
     nozzle_segs_by_z = {}
     deposit_segs_by_z = {}
+    iron_segs_by_z = {}
     in_prime = True
     z_key = None
     r_noz = CP.ROCKET_SPEC["nozzle_contact_r"]
     cur_f = 1200.0
     retracts = 0
+    unlifted_t0_travels = 0
+    t1_e5_restarts = 0
+    saw_t1_before = False
+    pending_t1_restart = None
+    in_iron = False
     t_t0_s = 0.0
     t_t1_s = 0.0
     t_travel_s = 0.0
@@ -857,13 +932,20 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
     for l in lines:
         if l.startswith("; End priming"):
             in_prime = False
+            in_iron = False
         elif l.startswith("; LAYER:"):
             z_key = round(float(l.split("[")[1].split("]")[0]), 2)
+            in_iron = False
         elif l.startswith("T0"):
             tool = "T0"
+            in_iron = False
         elif l.startswith("T1"):
+            if tool == "T0" and saw_t1_before:
+                pending_t1_restart = 0.0
             tool = "T1"
+            in_iron = False
         elif l.startswith("; Debug: MovePolygon starts") and tool == "T0":
+            in_iron = False
             tr = dict(z=z_key, u_re=0.0, pre_L=0.0, pre_U=0.0, pre_V=0.0, post_L=0.0, post_V=0.0, cut=False,
                       n_segs=[], d_segs=[], prime=in_prime)
         elif tr is not None:
@@ -876,6 +958,7 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
                 if not tr["prime"] and z_key is not None and tr["n_segs"]:
                     nozzle_segs_by_z.setdefault(z_key, []).extend(tr["n_segs"])
                     deposit_segs_by_z.setdefault(z_key, []).extend(tr["d_segs"])
+                in_iron = (not tr["prime"]) and (z_key is not None)
                 tr = None
             elif l.startswith("G0 ") or l.startswith("G1 "):
                 fv = gval(l, "F")
@@ -893,6 +976,10 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
                         t_t0_s += dt
                     elif d3 > 1e-5:
                         t_travel_s += dt
+                    if l.startswith("G0 ") and tr["u_re"] == 0.0 and ds > 1.5 and min(cur[2], nz) <= (z_key or 0.0) + 0.05:
+                        unlifted_t0_travels += 1
+                    elif l.startswith("G0 ") and tr["u_re"] > 0.0 and ds > 1e-5 and z_key is not None:
+                        tr["n_segs"].append(LineString([(cur[0], cur[1]), (nx, ny)]))
                 if l.startswith("G1 ") and ds > 1e-5 and (u is not None or v is not None):
                     tr["n_segs"].append(LineString([(cur[0], cur[1]), (nx, ny)]))
                     if ds >= 0.03:
@@ -913,6 +1000,8 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
                         tr["post_V"] += (v or 0.0)
                 cur = [nx, ny, nz]
                 continue
+        elif l.startswith("M400"):
+            in_iron = False
         if l.startswith("G0 ") or l.startswith("G1 "):
             fv = gval(l, "F")
             if fv is not None:
@@ -922,11 +1011,23 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
             ds = math.hypot(nx - cur[0], ny - cur[1])
             d3 = math.hypot(ds, nz - cur[2])
             dt = d3 / max(cur_f / 60.0, 0.1) if d3 > 0 else 0.0
+            if in_iron and tool == "T0" and l.startswith("G0 ") and ds > 1e-5 and abs(nz - cur[2]) < 1e-4 and z_key is not None:
+                seg = LineString([(cur[0], cur[1]), (nx, ny)])
+                iron_segs_by_z.setdefault(z_key, []).append(seg)
+                nozzle_segs_by_z.setdefault(z_key, []).append(seg)
             if l.startswith("G1 ") and tool == "T1" and z_key is not None and not in_prime:
                 e = gval(l, "E")
+                if pending_t1_restart is not None and e is not None:
+                    if ds <= 1e-5:
+                        pending_t1_restart += e
+                    elif e > 0:
+                        assert abs(pending_t1_restart - 5.0) <= 0.05, f"Z={z_key} 切回 T1 漏补 E5 ({pending_t1_restart:.3f})"
+                        t1_e5_restarts += 1
+                        pending_t1_restart = None
                 if e is not None and e < 0:
                     retracts += 1
                 if e is not None and e > 0 and ds > 1e-5:
+                    saw_t1_before = True
                     plastic_segs_by_z.setdefault(z_key, []).append(LineString([(cur[0], cur[1]), (nx, ny)]))
                     t_t1_s += dt
                 elif d3 > 1e-5:
@@ -946,8 +1047,12 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
         vp_post = t["post_V"] / max(t["post_L"], 1e-9)
         assert abs(vp_post / vp_pre - CP.ROCKET_SPEC["v_after_cut_mult"]) <= 0.01, f"轨 #{i} 切后 V 倍数异常"
 
+    assert unlifted_t0_travels == 0, f"发现 {unlifted_t0_travels} 次未抬 Z 的 T0 轨间横移"
+    assert pending_t1_restart is None, "末次切回 T1 未执行 E5 回补"
+
     min_dep_sep = float("inf")
     min_noz_sep = float("inf")
+    iron_wall_hits = 0
     for zk in deposit_segs_by_z:
         if zk not in plastic_segs_by_z:
             continue
@@ -957,6 +1062,12 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
         min_dep_sep = min(min_dep_sep, d_dep)
         min_noz_sep = min(min_noz_sep, d_noz)
         assert d_dep >= min_sep_mm, f"Z={zk} 实铺纤维与塑料间距过近 ({d_dep:.3f} < {min_sep_mm} mm)"
+        assert d_noz >= min_nozzle_sep_mm, f"Z={zk} T0 喷嘴路径与塑料间距过近 ({d_noz:.3f} < {min_nozzle_sep_mm} mm)"
+        if zk in iron_segs_by_z:
+            iu = shapely.unary_union(iron_segs_by_z[zk])
+            if float(p_union.distance(iu)) < min_nozzle_sep_mm:
+                iron_wall_hits += 1
+    assert iron_wall_hits == 0, f"发现 {iron_wall_hits} 个层存在 T0 熨平撞墙/越线"
 
     t0_f1800_pct = round(100.0 * t0_fast_dist / max(t0_pre_dist, 1e-9), 1)
     if t0_pre_dist > 500.0:
@@ -968,6 +1079,9 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
         post_cut_len_max=round(max(t["post_L"] for t in tracks), 3),
         min_deposited_sep_mm=round(min_dep_sep, 3) if math.isfinite(min_dep_sep) else None,
         min_nozzle_sep_mm=round(min_noz_sep, 3) if math.isfinite(min_noz_sep) else None,
+        unlifted_t0_travels=unlifted_t0_travels,
+        t1_e5_restarts=t1_e5_restarts,
+        iron_wall_hits=iron_wall_hits,
         total_u_m=round(sum(t["pre_U"] for t in tracks) / 1000.0, 3),
         retracts=retracts,
         t0_f1800_pct=t0_f1800_pct,

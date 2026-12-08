@@ -49,7 +49,7 @@ def parse_gcode_for_viewer(path, max_layers=None):
     cur = [0.0, 0.0, 0.0]
     tool = "T0"
     p_role = 0       # 0=wall, 1=infill
-    in_prime = True
+    in_prime = False
     cut_active = False
     iron_pending = False
 
@@ -84,13 +84,19 @@ def parse_gcode_for_viewer(path, max_layers=None):
         return int(min(65535, max(0, round(v * 100.0))))
 
     for l in lines:
-        if l.startswith("; End priming"):
+        if l.startswith("; Start priming"):
+            in_prime = True
+        elif l.startswith("; End priming"):
             in_prime = False
+            iron_pending = False
         elif l.startswith("; LAYER:"):
             zv = float(l.split("[")[1].split("]")[0])
+            iron_pending = False
             start_layer(len(layers) + 1, zv)
             if max_layers and len(layers) >= max_layers:
                 break
+        elif l.startswith("; MACROLAYER:") or l.startswith("M400"):
+            iron_pending = False
         elif l.startswith("T0"):
             tool = "T0"
             cut_active = False
@@ -101,7 +107,7 @@ def parse_gcode_for_viewer(path, max_layers=None):
             iron_pending = False
         elif l.startswith("; Inset") or l.startswith("; Skirt"):
             p_role = 0
-        elif l.startswith("; Solid infill") or l.startswith("; Cellular infill") or l.startswith("; Bottom") or l.startswith("; Top"):
+        elif l.startswith("; Solid infill") or l.startswith("; Cellular infill") or l.startswith("; Bridge") or l.startswith("; Bottom") or l.startswith("; Top"):
             p_role = 1
         elif l.startswith("; Debug: MovePolygon starts") and tool == "T0":
             cut_active = False
@@ -128,16 +134,15 @@ def parse_gcode_for_viewer(path, max_layers=None):
                 e_v = vals.get("E", 0.0)
                 u_v = vals.get("U", 0.0)
                 v_v = vals.get("V", 0.0)
-                if l.startswith("G1 "):
-                    if e_v > 0: cur_layer["e_mm"] += e_v
-                    if u_v > 0 and "Extrude restart" not in l: cur_layer["u_mm"] += u_v
-                    if v_v > 0 and "Extrude restart" not in l: cur_layer["v_mm"] += v_v
                 if ds > 1e-4:
+                    if l.startswith("G1 ") or l.startswith("G2 ") or l.startswith("G3 "):
+                        if e_v > 0: cur_layer["e_mm"] += e_v
+                    if l.startswith("G1 "):
+                        if u_v > 0 and "Extrude restart" not in l: cur_layer["u_mm"] += u_v
+                        if v_v > 0 and "Extrude restart" not in l: cur_layer["v_mm"] += v_v
                     if l.startswith("G0 "):
                         k = 4 if iron_pending else 5
-                        if iron_pending:
-                            iron_pending = False
-                        if abs(nz - cur[2]) < 1e-4 and ds > 0.35:
+                        if abs(nz - cur[2]) < 1e-4 and ds > (0.05 if iron_pending else 0.35):
                             cur_layer["raw_segs"].append([k, q(cur[0]), q(cur[1]), q(nx), q(ny)])
                     elif l.startswith("G1 "):
                         if tool == "T1" and e_v > 0:
@@ -173,6 +178,7 @@ def main():
         ("support_left", "左支撑 (40层 · 9.6 mm)", "out/desk40/cf/gcode/support_cf_left.gcode"),
         ("panel", "面板 (66层 · 5.28/15.84 mm)", "out/desk40/cf/gcode/panel_cf.gcode"),
         ("beam", "后横梁 (66层 · 7.68/15.84 mm)", "out/desk40/cf/gcode/beam_cf.gcode"),
+        ("clip_x6", "卡子 ×6 (21层 · 纯PETG)", "out/desk40/cf/gcode/clip_cf_x6.gcode"),
         ("calib_custom", "标定板 · cf_gcode.py", "out/desk40/cf/calib_custom.gcode"),
         ("sample_rocket", "标定板 · Rocket Slicer", "/mnt/c/Users/17591/Desktop/sample_rocket.gcode"),
     ]

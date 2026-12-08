@@ -202,7 +202,7 @@ def build_support_layers(scale=1.0):
 
 
 # ======================= 2. 面板参数化 CAD =======================
-def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF):
+def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF, n_loops=2):
     """
     构造面板 CAD（打印坐标，0.24 mm 层高）：
       - 端头插指 + 台肩区（|X| >= HALF_CF - 3.0）：高 15.84 mm（66 层）
@@ -259,13 +259,22 @@ def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF):
 
     nl_tot = int(round(CP.H_LINK_JOINT / CP.CFC_LH))   # 66
     nl_mid = int(round(H_mid / CP.CFC_LH))             # 22
+    H_mid = round(nl_mid * CP.CFC_LH, 4)
     layer_polys = [full_low if k < nl_mid else full_high for k in range(nl_tot)]
 
-    # 夹芯层分配：底 2 层 cap + 6 层 CFC + 中间芯层 + 跨中顶 6 层 CFC + 端头顶 6 层 CFC
+    # 夹芯层分配：底 2 层 cap + 6 层 CFC + 中间芯层 + 跨中顶 6 层 CFC + 端头顶 6 层 CFC（并剔除不可达孤立插指层）
     is_cfc = np.zeros(nl_tot, dtype=bool)
     is_cfc[CP.PANEL_CFC_CAP : CP.PANEL_CFC_CAP + CP.PANEL_CFC_SKIN] = True
     is_cfc[nl_mid - CP.PANEL_CFC_CAP - CP.PANEL_CFC_SKIN : nl_mid - CP.PANEL_CFC_CAP] = True
     is_cfc[nl_tot - CP.PANEL_CFC_CAP - CP.PANEL_CFC_SKIN : nl_tot - CP.PANEL_CFC_CAP] = True
+    _tr_cache = {}
+    for k in range(nl_tot):
+        if is_cfc[k]:
+            pk = CF._poly_key(layer_polys[k])
+            if pk not in _tr_cache:
+                _tr_cache[pk] = len(CF.spiralize_cfc_tracks(layer_polys[k], n_loops=n_loops)["tracks"]) > 0
+            if not _tr_cache[pk]:
+                is_cfc[k] = False
 
     man_m3d = _m3d_extrude(mid_clean, 0.0, H_mid) + _m3d_extrude(end_2d, 0.0, CP.H_LINK_JOINT)
     b_shape = _b123d_extrude(mid_clean, 0.0, H_mid) + _b123d_extrude(end_2d, 0.0, CP.H_LINK_JOINT)
@@ -274,7 +283,7 @@ def build_panel_layers(scale=1.0, H_mid=CP.H_PANEL_CF):
 
 
 # ======================= 3. 后横梁参数化 CAD =======================
-def build_beam_layers(scale=1.0, H_mid=CP.H_BEAM_CF):
+def build_beam_layers(scale=1.0, H_mid=CP.H_BEAM_CF, n_loops=2):
     """
     依据对称接触优化 beam_cf.png 构造后横梁 CAD（打印坐标，0.24 mm 层高）：
       - 两侧直通纵肋宽 5.0 mm（容纳双圈 0.80 mm 螺旋碳纤贯穿两端）+ 2 组对称 3.8 mm X 形腹板桁架；
@@ -322,6 +331,7 @@ def build_beam_layers(scale=1.0, H_mid=CP.H_BEAM_CF):
 
     nl_tot = int(round(CP.H_LINK_JOINT / CP.CFC_LH))   # 66
     nl_mid = int(round(H_mid / CP.CFC_LH))             # 32
+    H_mid = round(nl_mid * CP.CFC_LH, 4)
     nl_step = int(round(H_step / CP.CFC_LH))           # 48
     layer_polys = [full_low if k < nl_mid else (full_step if k < nl_step else full_high) for k in range(nl_tot)]
 
@@ -330,6 +340,14 @@ def build_beam_layers(scale=1.0, H_mid=CP.H_BEAM_CF):
     is_cfc[nl_mid - CP.BEAM_CFC_CAP - CP.BEAM_CFC_SKIN : nl_mid - CP.BEAM_CFC_CAP] = True
     is_cfc[nl_step - 5 : nl_step - 1] = True
     is_cfc[nl_tot - CP.BEAM_CFC_CAP - CP.BEAM_CFC_SKIN : nl_tot - CP.BEAM_CFC_CAP] = True
+    _tr_cache = {}
+    for k in range(nl_tot):
+        if is_cfc[k]:
+            pk = CF._poly_key(layer_polys[k])
+            if pk not in _tr_cache:
+                _tr_cache[pk] = len(CF.spiralize_cfc_tracks(layer_polys[k], n_loops=n_loops)["tracks"]) > 0
+            if not _tr_cache[pk]:
+                is_cfc[k] = False
 
     man_m3d = (_m3d_extrude(mid_clean, 0.0, H_mid)
                + _m3d_extrude(mid_clean.intersection(step_zone), H_mid, H_step)
@@ -362,25 +380,33 @@ def build_all(sup_scale=1.0, panel_scale=1.0, beam_scale=1.0,
         box(0, 0, 8.0, 8.0),
         box(P.X_MAX - 8.0, 0, P.X_MAX, 8.0),
     ])
+    sup_solid_mask = shapely.unary_union([
+        P.joint_rect(P.BEAM_W + 2 * CP.CLAMP_WALL_CF + 2.0, P.BEAM_H + 2 * CP.CLAMP_WALL_CF + 2.0, j)
+        for j in P.JOINTS
+    ]).buffer(0)
     sup_fiber = CF.summarize_part_fibers(sup_layers, sup_cfc, layer_h=CP.CFC_LH, n_loops=n_loops,
                                          core_infill=CP.SUP_CORE_INFILL, interface_mask=sup_iface)
 
     # 2) 面板
-    pan = build_panel_layers(scale=panel_scale, H_mid=H_panel)
+    pan = build_panel_layers(scale=panel_scale, H_mid=H_panel, n_loops=n_loops)
+    H_panel = pan["H_mid"]
     pan_iface = shapely.unary_union([
         box(-CP.HALF_CF - 25.0, vc - PN.V0 - 22.0, -CP.HALF_CF + 4.0, vc - PN.V0 + 22.0) for vc in PN.VC
     ] + [
         box(CP.HALF_CF - 4.0, vc - PN.V0 - 22.0, CP.HALF_CF + 25.0, vc - PN.V0 + 22.0) for vc in PN.VC
     ])
+    pan_solid_mask = pan["end_poly"].buffer(2.0).buffer(0)
     pan_fiber = CF.summarize_part_fibers(pan["layer_polys"], pan["is_cfc"], layer_h=CP.CFC_LH,
                                          n_loops=n_loops, core_infill=CP.PANEL_CORE_INFILL, interface_mask=pan_iface)
 
     # 3) 后横梁
-    bm = build_beam_layers(scale=beam_scale, H_mid=H_beam)
+    bm = build_beam_layers(scale=beam_scale, H_mid=H_beam, n_loops=n_loops)
+    H_beam = bm["H_mid"]
     bm_iface = shapely.unary_union([
         box(-CP.HALF_CF - 25.0, -22.0, -CP.HALF_CF + 4.0, 22.0),
         box(CP.HALF_CF - 4.0, -22.0, CP.HALF_CF + 25.0, 22.0),
     ])
+    bm_solid_mask = bm["end_poly"].buffer(2.0).buffer(0)
     bm_fiber = CF.summarize_part_fibers(bm["layer_polys"], bm["is_cfc"], layer_h=CP.CFC_LH,
                                         n_loops=n_loops, core_infill=CP.BEAM_CORE_INFILL, interface_mask=bm_iface)
 
@@ -523,9 +549,9 @@ def build_all(sup_scale=1.0, panel_scale=1.0, beam_scale=1.0,
     # 额外保存分层几何与参数供 cf_fea.py 使用
     import pickle
     pickle.dump(dict(
-        sup_layers=sup_layers, sup_cfc=sup_cfc,
-        pan_layers=pan["layer_polys"], pan_cfc=pan["is_cfc"],
-        bm_layers=bm["layer_polys"], bm_cfc=bm["is_cfc"],
+        sup_layers=sup_layers, sup_cfc=sup_cfc, sup_solid_mask=sup_solid_mask,
+        pan_layers=pan["layer_polys"], pan_cfc=pan["is_cfc"], pan_solid_mask=pan_solid_mask,
+        bm_layers=bm["layer_polys"], bm_cfc=bm["is_cfc"], bm_solid_mask=bm_solid_mask,
         n_loops=n_loops,
         params=dict(sup_scale=sup_scale, panel_scale=panel_scale, beam_scale=beam_scale,
                     H_panel=H_panel, H_beam=H_beam),
