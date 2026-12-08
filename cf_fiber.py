@@ -340,6 +340,69 @@ def _pull_nozzle_inside(pts, safe_poly, r_noz=0.60, max_iter=20):
     return p
 
 
+def _trim_polyline_tail(seq, gap):
+    """从开链尾端回退截断 gap (mm) 弧长，避免螺旋收尾与起点/过渡桥重迭。"""
+    p = np.asarray(seq, dtype=np.float64)
+    if len(p) < 2:
+        return p
+    ls = LineString(p)
+    if ls.length <= gap + 1.0:
+        return p
+    target = float(ls.length) - float(gap)
+    out = [p[0]]
+    acc = 0.0
+    for i in range(len(p) - 1):
+        d = float(np.hypot(p[i + 1, 0] - p[i, 0], p[i + 1, 1] - p[i, 1]))
+        if acc + d >= target:
+            t = (target - acc) / max(d, 1e-9)
+            out.append(p[i] + t * (p[i + 1] - p[i]))
+            break
+        out.append(p[i + 1])
+        acc += d
+    return np.asarray(out, dtype=np.float64)
+
+
+def _extract_forward_iron(ring_pts, start_pt, tail_tan, iron_len=7.4, safe_outer=None, r_noz=0.60):
+    """沿着环切向顺向提取长度 >= iron_len 的前向熨平折线（匹配 Rocket Slicer 顺向熨平并避开外墙）。"""
+    ring = np.asarray(ring_pts, dtype=np.float64)
+    if len(ring) < 3:
+        return np.vstack([start_pt, start_pt + iron_len * tail_tan])
+    n = len(ring)
+    j0 = int(np.argmin(np.hypot(ring[:, 0] - start_pt[0], ring[:, 1] - start_pt[1])))
+    # 沿环正方向找首个落在 start_pt 前方的点（(p - start_pt)·tail_tan > 0.2）
+    cand = None
+    for off_i in range(1, n + 1):
+        idx = (j0 + off_i) % n
+        dv = ring[idx] - start_pt
+        d = float(np.hypot(dv[0], dv[1]))
+        if d > 0.25 and float(np.dot(dv / d, tail_tan)) > 0.5:
+            cand = idx
+            break
+    if cand is None:
+        return np.vstack([start_pt, start_pt + iron_len * tail_tan])
+
+    out = [start_pt.copy()]
+    acc = 0.0
+    need = float(iron_len) + 1.2
+    prev = start_pt
+    for step_i in range(n + 2):
+        pt = ring[(cand + step_i) % n]
+        d = float(np.hypot(pt[0] - prev[0], pt[1] - prev[1]))
+        if d < 1e-4:
+            continue
+        if acc + d >= need:
+            t = (need - acc) / d
+            out.append(prev + t * (pt - prev))
+            break
+        out.append(pt.copy())
+        acc += d
+        prev = pt
+    pts_ir = _fillet_polyline_corners(np.asarray(out, dtype=np.float64), r_fillet=1.5, angle_deg_thresh=20.0, ds_arc=0.35, closed=False)
+    if safe_outer is not None and not safe_outer.is_empty:
+        pts_ir = _pull_nozzle_inside(pts_ir, safe_outer, r_noz=r_noz, max_iter=20)
+    return pts_ir
+
+
 def _pick_seam_index(pts):
     """选择最长直线段起点后约 2 mm 处作为起/落纤接缝索引（保证首段 6.6 mm 锚定与张紧落在直边内）。"""
     n = len(pts)
@@ -398,11 +461,13 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
     if min_track_len is None:
         min_track_len = spec["min_track_len"]
 
-    # 收集每一圈的 (coords, is_hole, parent_center) 环
+    # 收集每一圈的 (coords, is_hole, parent_center) 环，采用形态学开运算 r_open=0.42 mm 消除狭缝并保证双侧纤维中心距 >= 0.77 mm
+    r_open = 0.5 * cfc_w + 0.02
     rings_by_loop = []
     for k in range(n_loops):
         off = outer_plastic_w + (k + 0.5) * cfc_w
-        eroded = poly.buffer(-off, join_style=1, quad_segs=24)
+        core = poly.buffer(-(off + r_open), join_style=1, quad_segs=24)
+        eroded = core.buffer(r_open, join_style=1, quad_segs=24) if not core.is_empty else Polygon()
         k_rings = []
         for p in _polys(eroded):
             p = orient(p, 1.0)
@@ -455,28 +520,25 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
     noz_segs = []
 
     for fam in families:
-        # 从最外环 r0 开始拼接：r0[seam0..end] -> r1[entry..seam1..end] -> ... -> 回到首点前短停留闭合
+        # 从最外环 r0 开始拼接，并在圈尾回退留出间隙避免同轨自叠，顺向延续至前段闭合环做 7.4 mm 熨平
         seam0 = _pick_seam_index(fam[0]["pts"])
         pts_list = []
         r0 = np.roll(fam[0]["pts"], -seam0, axis=0)
-        # 首圈走一完整圈并在接缝后略微错位进入次圈（~1.2 * cfc_w 过渡斜段）
         if len(fam) == 1:
-            seq = np.vstack([r0, r0[0:1]])
+            seq = _trim_polyline_tail(np.vstack([r0, r0[0:1]]), gap=0.90)
+            iron_ring = r0
         else:
-            r0_closed = np.vstack([r0, r0[0:1]])
-            cur_end = r0_closed[-1]
-            # 沿切向略退 1.2*cfc_w 给斜渡留空间
-            dvec = r0[1] - r0[0]
-            dlen = float(np.hypot(dvec[0], dvec[1]))
-            step_gap = max(1.0, 1.2 * cfc_w)
-            pts_list.append(r0_closed[:-1])
+            step_gap = max(1.2, 1.5 * cfc_w)
+            r0_trim = _trim_polyline_tail(np.vstack([r0, r0[0:1]]), gap=0.90)
+            cur_end = r0_trim[-1]
+            pts_list.append(r0_trim)
+            iron_ring = r0
             for m_idx in range(1, len(fam)):
                 rm = fam[m_idx]["pts"]
                 # 在 rm 上找距离 cur_end 最近点的下一段（向前移动 step_gap 形成 45° 斜渡）
                 dists = np.hypot(rm[:, 0] - cur_end[0], rm[:, 1] - cur_end[1])
                 j0 = int(np.argmin(dists))
                 rm_rot = np.roll(rm, -j0, axis=0)
-                # 沿 rm_rot 累计弧长推进 step_gap，使过渡斜线约 45°
                 seg_l = np.hypot(np.diff(rm_rot[:, 0], append=rm_rot[0, 0]),
                                  np.diff(rm_rot[:, 1], append=rm_rot[0, 1]))
                 cum_s = np.cumsum(seg_l)
@@ -490,9 +552,9 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
                 t_next = rm_shifted[1] - rm_shifted[0]
                 if float(np.dot(t_prev, t_next)) < 0.0:
                     rm_shifted = np.vstack([rm_shifted[0:1], rm_shifted[1:][::-1]])
-                # 结束于接入点前 1 个步距（避免与前导重迭）
                 if m_idx == len(fam) - 1:
-                    rm_seq = np.vstack([rm_shifted, rm_shifted[0:1]])
+                    rm_seq = _trim_polyline_tail(np.vstack([rm_shifted, rm_shifted[0:1]]), gap=step_gap + 1.00)
+                    iron_ring = rm_shifted
                 else:
                     rm_seq = rm_shifted
                 pts_list.append(rm_seq)
@@ -513,22 +575,30 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
         if tot_len < min_track_len:
             dropped.append(round(tot_len, 2))
             continue
+
+        t_end_vec = seq[-1] - seq[-2]
+        t_end_vec = t_end_vec / max(float(np.hypot(t_end_vec[0], t_end_vec[1])), 1e-9)
+        iron_pts = _extract_forward_iron(iron_ring, seq[-1], t_end_vec,
+                                         iron_len=float(spec["iron_len"]), safe_outer=safe_outer, r_noz=r_noz)
+
         chan_polys.append(ls_seq.buffer(0.5 * cfc_w, cap_style=1, join_style=1))
-        diffs_s = np.diff(seq, axis=0)
-        lens_s = np.hypot(diffs_s[:, 0], diffs_s[:, 1])
-        prev_n_end = None
-        for idx_s in range(len(lens_s)):
-            if lens_s[idx_s] <= 1e-5:
-                continue
-            t_s = diffs_s[idx_s] / lens_s[idx_s]
-            np0 = seq[idx_s] + r_noz * t_s
-            np1 = seq[idx_s + 1] + r_noz * t_s
-            if prev_n_end is not None and np.hypot(np0[0] - prev_n_end[0], np0[1] - prev_n_end[1]) > 0.02:
-                noz_segs.append(LineString([prev_n_end, np0]))
-            noz_segs.append(LineString([np0, np1]))
-            prev_n_end = np1
+        for p_chain in (seq, iron_pts):
+            diffs_s = np.diff(p_chain, axis=0)
+            lens_s = np.hypot(diffs_s[:, 0], diffs_s[:, 1])
+            prev_n_end = None
+            for idx_s in range(len(lens_s)):
+                if lens_s[idx_s] <= 1e-5:
+                    continue
+                t_s = diffs_s[idx_s] / lens_s[idx_s]
+                np0 = p_chain[idx_s] + r_noz * t_s
+                np1 = p_chain[idx_s + 1] + r_noz * t_s
+                if prev_n_end is not None and np.hypot(np0[0] - prev_n_end[0], np0[1] - prev_n_end[1]) > 0.02:
+                    noz_segs.append(LineString([prev_n_end, np0]))
+                noz_segs.append(LineString([np0, np1]))
+                prev_n_end = np1
         tracks.append(dict(
             pts=seq,
+            iron_pts=iron_pts,
             is_hole=bool(fam[0]["is_hole"]),
             n_loops_used=len(fam),
             length=round(tot_len, 3),

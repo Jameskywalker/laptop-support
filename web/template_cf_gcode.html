@@ -270,8 +270,8 @@ function fitToPreset(p) {
   if (minX > maxX) { minX = 50; minY = 50; maxX = 250; maxY = 250; }
   const rect = canvas.getBoundingClientRect();
   const pad = 48;
-  const sx = Math.max(0.5, (rect.width - pad * 2) / Math.max(10, maxX - minX));
-  const sy = Math.max(0.5, (rect.height - pad * 2) / Math.max(10, maxY - minY));
+  const sx = Math.max(0.1, (rect.width - pad * 2) / Math.max(10, maxX - minX));
+  const sy = Math.max(0.1, (rect.height - pad * 2) / Math.max(10, maxY - minY));
   cam.scale = Math.min(sx, sy);
   cam.cx = 0.5 * (minX + maxX);
   cam.cy = 0.5 * (minY + maxY);
@@ -692,8 +692,9 @@ function parseGcodeTextJS(name, text) {
       }
       if (curLayer && !inPrime) {
         const ds = Math.hypot(nx - curX, ny - curY);
+        const isArcCircle = (l.startsWith("G2 ") || l.startsWith("G3 ")) && (Math.abs(iOff) > 1e-4 || Math.abs(jOff) > 1e-4);
         const isRestart = l.includes("Extrude restart");
-        if (ds > 1e-4) {
+        if (ds > 1e-4 || isArcCircle) {
           if ((l.startsWith("G1 ") || l.startsWith("G2 ") || l.startsWith("G3 ")) && eV > 0) curLayer.e_mm += eV;
           if (l.startsWith("G1 ")) {
             if (uV > 0 && !isRestart) curLayer.u_mm += uV;
@@ -701,7 +702,7 @@ function parseGcodeTextJS(name, text) {
           }
           if (l.startsWith("G0 ")) {
             const k = ironPending ? 4 : 5;
-            if (Math.abs(nz - curZ) < 1e-4 && ds > (ironPending ? 0.05 : 0.35)) {
+            if (Math.abs(nz - curZ) < 1e-4 && ds > (ironPending ? 0.005 : 0.35)) {
               curLayer.rawSegs.push(k, q(curX), q(curY), q(nx), q(ny));
             }
           } else if (l.startsWith("G1 ")) {
@@ -711,7 +712,7 @@ function parseGcodeTextJS(name, text) {
               const k = (cutActive || uV === 0) ? 3 : 2;
               curLayer.rawSegs.push(k, q(curX), q(curY), q(nx), q(ny));
             }
-          } else if ((l.startsWith("G2 ") || l.startsWith("G3 ")) && tool === "T1" && eV > 0) {
+          } else if (isArcCircle && tool === "T1" && eV > 0) {
             const cx = curX + iOff, cy = curY + jOff, r = Math.hypot(curX - cx, curY - cy);
             if (r >= 1e-6) {
               const ccw = l.startsWith("G3 ");

@@ -58,11 +58,11 @@ def parse_gcode_for_viewer(path, max_layers=None):
     geoms = []
     geom_map = {}
 
-    def start_layer(idx, zv):
+    def start_layer(zv):
         nonlocal cur_layer
         if cur_layer is not None:
             finalize_layer(cur_layer)
-        cur_layer = dict(idx=idx, z=round(zv, 3), raw_segs=[], cuts=[], u_mm=0.0, v_mm=0.0, e_mm=0.0, f_tracks=0)
+        cur_layer = dict(idx=len(layers) + 1, z=round(zv, 3), raw_segs=[], cuts=[], u_mm=0.0, v_mm=0.0, e_mm=0.0, f_tracks=0)
 
     def finalize_layer(ly):
         arr = np.asarray(ly.pop("raw_segs"), dtype=np.uint16) if ly["raw_segs"] else np.zeros((0, 5), dtype=np.uint16)
@@ -92,9 +92,9 @@ def parse_gcode_for_viewer(path, max_layers=None):
         elif l.startswith("; LAYER:"):
             zv = float(l.split("[")[1].split("]")[0])
             iron_pending = False
-            start_layer(len(layers) + 1, zv)
-            if max_layers and len(layers) >= max_layers:
+            if max_layers and cur_layer is not None and len(layers) + 1 >= max_layers:
                 break
+            start_layer(zv)
         elif l.startswith("; MACROLAYER:") or l.startswith("M400"):
             iron_pending = False
         elif l.startswith("T0"):
@@ -131,10 +131,13 @@ def parse_gcode_for_viewer(path, max_layers=None):
             nz = vals.get("Z", nz)
             if cur_layer is not None and not in_prime:
                 ds = math.hypot(nx - cur[0], ny - cur[1])
+                i_off = vals.get("I", 0.0)
+                j_off = vals.get("J", 0.0)
+                is_arc_circle = (l.startswith("G2 ") or l.startswith("G3 ")) and (abs(i_off) > 1e-4 or abs(j_off) > 1e-4)
                 e_v = vals.get("E", 0.0)
                 u_v = vals.get("U", 0.0)
                 v_v = vals.get("V", 0.0)
-                if ds > 1e-4:
+                if ds > 1e-4 or is_arc_circle:
                     if l.startswith("G1 ") or l.startswith("G2 ") or l.startswith("G3 "):
                         if e_v > 0: cur_layer["e_mm"] += e_v
                     if l.startswith("G1 "):
@@ -142,7 +145,7 @@ def parse_gcode_for_viewer(path, max_layers=None):
                         if v_v > 0 and "Extrude restart" not in l: cur_layer["v_mm"] += v_v
                     if l.startswith("G0 "):
                         k = 4 if iron_pending else 5
-                        if abs(nz - cur[2]) < 1e-4 and ds > (0.05 if iron_pending else 0.35):
+                        if abs(nz - cur[2]) < 1e-4 and ds > (0.005 if iron_pending else 0.35):
                             cur_layer["raw_segs"].append([k, q(cur[0]), q(cur[1]), q(nx), q(ny)])
                     elif l.startswith("G1 "):
                         if tool == "T1" and e_v > 0:
@@ -150,8 +153,8 @@ def parse_gcode_for_viewer(path, max_layers=None):
                         elif tool == "T0" and (v_v > 0 or u_v > 0) and "Extrude restart" not in l:
                             k = 3 if (cut_active or u_v == 0.0) else 2
                             cur_layer["raw_segs"].append([k, q(cur[0]), q(cur[1]), q(nx), q(ny)])
-                    elif (l.startswith("G2 ") or l.startswith("G3 ")) and tool == "T1" and e_v > 0:
-                        for ax0, ay0, ax1, ay1 in _expand_arc(cur[0], cur[1], nx, ny, vals.get("I", 0.0), vals.get("J", 0.0), l.startswith("G3 ")):
+                    elif is_arc_circle and tool == "T1" and e_v > 0:
+                        for ax0, ay0, ax1, ay1 in _expand_arc(cur[0], cur[1], nx, ny, i_off, j_off, l.startswith("G3 ")):
                             cur_layer["raw_segs"].append([p_role, q(ax0), q(ay0), q(ax1), q(ay1)])
             cur = [nx, ny, nz]
 
@@ -175,9 +178,10 @@ def main():
     args = ap.parse_args()
 
     candidates = [
-        ("support_left", "左支撑 (40层 · 9.6 mm)", "out/desk40/cf/gcode/support_cf_left.gcode"),
-        ("panel", "面板 (66层 · 5.28/15.84 mm)", "out/desk40/cf/gcode/panel_cf.gcode"),
-        ("beam", "后横梁 (66层 · 7.68/15.84 mm)", "out/desk40/cf/gcode/beam_cf.gcode"),
+        ("support_left", "左支撑 (40层 · 9.52 mm)", "out/desk40/cf/gcode/support_cf_left.gcode"),
+        ("support_right", "右支撑 (40层 · 9.52 mm)", "out/desk40/cf/gcode/support_cf_right.gcode"),
+        ("panel", "面板 (66层 · 5.20/15.76 mm)", "out/desk40/cf/gcode/panel_cf.gcode"),
+        ("beam", "后横梁 (66层 · 7.60/15.76 mm)", "out/desk40/cf/gcode/beam_cf.gcode"),
         ("clip_x6", "卡子 ×6 (21层 · 纯PETG)", "out/desk40/cf/gcode/clip_cf_x6.gcode"),
         ("calib_custom", "标定板 · cf_gcode.py", "out/desk40/cf/calib_custom.gcode"),
         ("sample_rocket", "标定板 · Rocket Slicer", "/mnt/c/Users/17591/Desktop/sample_rocket.gcode"),
