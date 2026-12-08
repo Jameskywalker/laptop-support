@@ -3,11 +3,11 @@ FibreSeek 3 连续碳纤维（X-CCF）全套参数化 CAD 构建、装配校核�
 
 依据 cf_topopt.py 给出的各向异性主骨架与纤维主导方向，构造满足 CFC 连续纤维 DFM 规则的
 平直/等高台阶 2.5D 夹芯结构：
-  1. 支撑（左右镜像同款，T_CF = 9.60 mm = 30 层，较 PETG 15 mm 减薄 36%）：
-     保留 desk40 外包络、中段 1.5 mm 让位缝、三处方槽与 3.2 mm 连续纤维夹头。
-  2. 面板（等高跨中 H_PANEL_CF = 7.68 mm = 24 层 + 四角 16.0 mm 插指与台肩）：
+  1. 支撑（左右镜像同款，T_CF = 9.60 mm = 40 层 × 0.24 mm，较 PETG 15 mm 减薄 36%）：
+     保留 desk40 外包络、中段 1.5 mm 让位缝、三处方槽与 3.6 mm 连续纤维夹头。
+  2. 面板（等高跨中 H_PANEL_CF = 5.28 mm = 22 层 + 四角 15.84 mm 插指与台肩）：
      平顶等高跨中使上下 CFC 表层从左插指直通右插指零切断。
-  3. 后横梁（等高跨中 H_BEAM_CF = 8.96 mm = 28 层 + 两端 16.0 mm 插指与台肩）：
+  3. 后横梁（等高跨中 H_BEAM_CF = 7.68 mm = 32 层 + 过渡台阶 + 两端 15.84 mm 插指与台肩）：
      双侧贯通立肋 + 4 格对称 X 桁架，连续纤维无切断直通两端。
   4. U 形卡子：100% 沿用现有 params.clip_outline()（纯 PETG 弹性锁止，共 6 个）。
 
@@ -15,6 +15,7 @@ FibreSeek 3 连续碳纤维（X-CCF）全套参数化 CAD 构建、装配校核�
   STAND_VARIANT=desk40 .venv/bin/python cf_cad.py [--verify]
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -101,7 +102,22 @@ def _b123d_extrude(geom, z0, z1):
 
 def _to_trimesh(man):
     mm = man.to_mesh()
-    return trimesh.Trimesh(np.asarray(mm.vert_properties)[:, :3], np.asarray(mm.tri_verts), process=False)
+    tm = trimesh.Trimesh(np.asarray(mm.vert_properties)[:, :3], np.asarray(mm.tri_verts), process=False)
+    tm.update_faces(tm.area_faces > 1e-12)
+    tm.update_faces(tm.unique_faces())
+    tm.remove_unreferenced_vertices()
+    return tm
+
+
+def _check_stl_manifold(stl_path):
+    tm = trimesh.load_mesh(stl_path, force="mesh")
+    edge_cnt = np.bincount(tm.edges_unique_inverse) if len(tm.edges_unique_inverse) else np.empty(0, dtype=int)
+    zero_area = int(np.sum(tm.area_faces <= 1e-12))
+    non_manifold = int(np.sum(edge_cnt != 2))
+    assert tm.is_watertight and zero_area == 0 and non_manifold == 0, (
+        f"{stl_path} STL 校验失败: watertight={tm.is_watertight}, zero_area={zero_area}, non_manifold={non_manifold}"
+    )
+    return tm
 
 
 def _cfc_z_bands(layer_is_cfc, layer_h=CP.CFC_LH):
@@ -433,15 +449,17 @@ def build_all(sup_scale=1.0, panel_scale=1.0, beam_scale=1.0,
     }
     stl_meta = {}
     for nm in parts_b:
+        stl_path = f"{OUT_DIR}/{nm}.stl"
         tm = _to_trimesh(parts_m[nm])
-        tm.export(f"{OUT_DIR}/{nm}.stl")
+        tm.export(stl_path)
+        tm_disk = _check_stl_manifold(stl_path)
         export_step(parts_b[nm], f"{OUT_DIR}/{nm}.step")
-        oh = L3.overhang_check(parts_m[nm], float(tm.bounds[1][2]))
+        oh = L3.overhang_check(parts_m[nm], float(tm_disk.bounds[1][2]))
         stl_meta[nm] = dict(
-            watertight=bool(tm.is_watertight),
-            faces=int(len(tm.faces)),
+            watertight=bool(tm_disk.is_watertight),
+            faces=int(len(tm_disk.faces)),
             volume_cm3=round(float(parts_m[nm].volume() / 1000.0), 2),
-            bbox_mm=[round(float(x), 1) for x in (tm.bounds[1] - tm.bounds[0])],
+            bbox_mm=[round(float(x), 1) for x in (tm_disk.bounds[1] - tm_disk.bounds[0])],
             overhang_mm2=round(float(oh["悬空总面积_mm2"]), 3),
         )
 
@@ -450,7 +468,9 @@ def build_all(sup_scale=1.0, panel_scale=1.0, beam_scale=1.0,
         slabs = [m3d.Manifold.cube((xy_box[2] - xy_box[0], xy_box[3] - xy_box[1], z1 - z0)).translate((xy_box[0], xy_box[1], z0))
                  for z0, z1 in bands]
         mask_m = man_part ^ m3d.Manifold.batch_boolean(slabs, m3d.OpType.Add)
-        _to_trimesh(mask_m).export(f"{OUT_DIR}/{name}_cfc_mask.stl")
+        mask_path = f"{OUT_DIR}/{name}_cfc_mask.stl"
+        _to_trimesh(mask_m).export(mask_path)
+        _check_stl_manifold(mask_path)
         return bands
 
     sup_bands = _export_mask("support_cf_left", sup_man, _cfc_z_bands(sup_cfc), (-5, -5, P.X_MAX + 5, 150))
@@ -590,14 +610,26 @@ def main():
     if args.verify or args.verify_only:
         import pickle
         import cf_fea as FEA
-        cad = pickle.load(open(f"{OUT_DIR}/cad_layers.pkl", "rb"))
+        cad_path = f"{OUT_DIR}/cad_layers.pkl"
+        cad = pickle.load(open(cad_path, "rb"))
         res_sup = FEA.verify_support_cf(cad["sup_layers"], cad["sup_cfc"], n_loops=cad["n_loops"],
-                                        core_infill=CP.SUP_CORE_INFILL)
+                                        core_infill=CP.SUP_CORE_INFILL, n_cap=CP.SUP_CFC_CAP,
+                                        solid_mask=cad.get("sup_solid_mask"))
         res_pan = FEA.verify_link_cf("panel", cad["pan_layers"], cad["pan_cfc"], n_loops=cad["n_loops"],
-                                     core_infill=CP.PANEL_CORE_INFILL)
+                                     core_infill=CP.PANEL_CORE_INFILL, n_cap=CP.PANEL_CFC_CAP,
+                                     solid_mask=cad.get("pan_solid_mask"))
         res_bm = FEA.verify_link_cf("beam", cad["bm_layers"], cad["bm_cfc"], n_loops=cad["n_loops"],
-                                    core_infill=CP.BEAM_CORE_INFILL)
-        verify_all = dict(support=res_sup, panel=res_pan, beam=res_bm)
+                                    core_infill=CP.BEAM_CORE_INFILL, n_cap=CP.BEAM_CFC_CAP,
+                                    solid_mask=cad.get("bm_solid_mask"))
+        src_dir = os.path.dirname(os.path.abspath(__file__))
+        _sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+        meta = dict(
+            cad_layers_sha256=_sha(cad_path),
+            cf_fiber_sha256=_sha(os.path.join(src_dir, "cf_fiber.py")),
+            cf_fea_sha256=_sha(os.path.join(src_dir, "cf_fea.py")),
+            cf_params_sha256=_sha(os.path.join(src_dir, "cf_params.py")),
+        )
+        verify_all = dict(support=res_sup, panel=res_pan, beam=res_bm, meta=meta)
         json.dump(verify_all, open(f"{P.OUT_DIR}/cf/verify_cf.json", "w"), ensure_ascii=False, indent=2)
 
 

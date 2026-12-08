@@ -710,10 +710,23 @@ def summarize_part_fibers(layer_polys, layer_is_cfc, layer_h=None, n_loops=2,
     )
 
 
+def compute_solid_layers(layer_polys, n_cap):
+    """与 cf_gcode.py 1:1 一致的实心封皮层判定：底 n_cap 层、顶 n_cap 层及所有台阶露出顶面下 n_cap 层。"""
+    n = len(layer_polys)
+    areas = [float(p.area) if (p is not None and not p.is_empty) else 0.0 for p in layer_polys]
+    out = np.zeros(n, dtype=bool)
+    for k in range(n):
+        exposed_top = any(k + m < n and areas[k + m] < areas[k] - 1.0 for m in range(1, n_cap + 1))
+        out[k] = (k < n_cap) or (k >= n - n_cap) or exposed_top
+    return out
+
+
 def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
-                        cfc_w=None, core_infill=1.0, ss=4):
+                        cfc_w=None, core_infill=1.0, ss=4,
+                        is_solid=False, solid_mask=None, offset_xy=(0.0, 0.0)):
     """
     2D 截面 + 连续纤维路径在 (xc, yc) 网格上的精确 4×4 超采样光栅化。
+    支持传入 is_solid（底/顶/台阶封皮全实心）、solid_mask（接口实心掩膜）及 offset_xy（体素网格相对标准 CAD 坐标的平移）。
     返回 (in_solid_frac, gp, gf, theta)，形状均为 (nx, ny)。
     """
     if fff_wall is None:
@@ -724,38 +737,43 @@ def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
     hx = float(xc[1] - xc[0]) if nx > 1 else 1.0
     hy = float(yc[1] - yc[0]) if ny > 1 else 1.0
 
-    # 超采样坐标
+    # 超采样坐标并反算至标准 CAD 坐标系 (pts_q)
     sub_ox = (np.arange(ss) + 0.5) / ss - 0.5
     sub_oy = (np.arange(ss) + 0.5) / ss - 0.5
     sx = (xc[:, None] + hx * sub_ox[None, :]).ravel()
     sy = (yc[:, None] + hy * sub_oy[None, :]).ravel()
     SX, SY = np.meshgrid(sx, sy, indexing="ij")
     pts_sub = np.column_stack([SX.ravel(), SY.ravel()])
+    off = np.asarray(offset_xy, dtype=np.float64)
+    pts_q = pts_sub - off if (abs(off[0]) > 1e-12 or abs(off[1]) > 1e-12) else pts_sub
 
-    in_sub = shapely.contains_xy(poly, pts_sub[:, 0], pts_sub[:, 1]).reshape(nx, ss, ny, ss)
+    in_sub = shapely.contains_xy(poly, pts_q[:, 0], pts_q[:, 1]).reshape(nx, ss, ny, ss)
     solid_frac = in_sub.mean(axis=(1, 3))
 
     gf = np.zeros((nx, ny), dtype=np.float64)
     gp = np.zeros((nx, ny), dtype=np.float64)
     theta = np.zeros((nx, ny), dtype=np.float64)
 
-    def _sparse_petg():
-        if core_infill >= 0.999:
-            return solid_frac.copy()
-        core = poly.buffer(-fff_wall)
-        if core.is_empty:
-            return solid_frac.copy()
-        in_core = shapely.contains_xy(core, pts_sub[:, 0], pts_sub[:, 1]).reshape(nx, ss, ny, ss).mean(axis=(1, 3))
-        wall_f = np.maximum(0.0, solid_frac - in_core)
-        return wall_f + (core_infill ** 2) * in_core
+    def _petg_with_infill(sparse_geom, gf_arr):
+        if is_solid or core_infill >= 0.999:
+            return np.maximum(0.0, solid_frac - gf_arr)
+        g_sp = sparse_geom
+        if solid_mask is not None and not solid_mask.is_empty and g_sp is not None and not g_sp.is_empty:
+            g_sp = g_sp.difference(solid_mask)
+        if g_sp is None or g_sp.is_empty:
+            return np.maximum(0.0, solid_frac - gf_arr)
+        in_sparse = shapely.contains_xy(g_sp, pts_q[:, 0], pts_q[:, 1]).reshape(nx, ss, ny, ss).mean(axis=(1, 3))
+        in_sparse = np.minimum(in_sparse, np.maximum(0.0, solid_frac - gf_arr))
+        dense_petg = np.maximum(0.0, solid_frac - gf_arr - in_sparse)
+        return dense_petg + (core_infill ** 2) * in_sparse
 
     if not is_cfc:
-        return solid_frac, _sparse_petg(), gf, theta
+        return solid_frac, _petg_with_infill(poly.buffer(-fff_wall), gf), gf, theta
 
     info = extract_cfc_paths(poly, n_loops=n_loops, fff_wall=fff_wall, cfc_w=cfc_w, ds=0.25)
     tracks = info["tracks"]
     if not tracks:
-        return solid_frac, _sparse_petg(), gf, theta
+        return solid_frac, _petg_with_infill(poly.buffer(-fff_wall), gf), gf, theta
 
     all_pts = np.vstack([t["pts"] for t in tracks])
     all_ang = np.concatenate([t["theta"] for t in tracks])
@@ -769,7 +787,7 @@ def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
     s2_sub = np.zeros(in_flat.size, dtype=np.float64)
 
     if idx_in.size > 0:
-        dist, nn = tree.query(pts_sub[idx_in], workers=-1)
+        dist, nn = tree.query(pts_q[idx_in], workers=-1)
         hit = dist <= (0.5 * cfc_w)
         idx_hit = idx_in[hit]
         ang_hit = all_ang[nn[hit]]
@@ -779,21 +797,15 @@ def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
 
     gf = gf_sub.reshape(nx, ss, ny, ss).mean(axis=(1, 3))
     gf = np.minimum(gf, solid_frac)
-    if core_infill >= 0.999:
+    if is_solid or core_infill >= 0.999:
         gp = np.maximum(0.0, solid_frac - gf)
     else:
-        # 保留外墙 + 碳纤内挡墙全密实，内部非纤维芯区按 core_infill^2 折算
+        # 保留外墙 + 碳纤内挡墙 + solid_mask 全密实，内部非纤维芯区按 core_infill^2 折算
         chan_poly = info.get("channel_poly", Polygon())
         core_zone = poly.buffer(-fff_wall)
         if chan_poly is not None and not chan_poly.is_empty:
             core_zone = core_zone.difference(chan_poly.buffer(CP.FFF_LINE_W + 0.15, join_style=1))
-        if core_zone.is_empty:
-            gp = np.maximum(0.0, solid_frac - gf)
-        else:
-            in_sparse = shapely.contains_xy(core_zone, pts_sub[:, 0], pts_sub[:, 1]).reshape(nx, ss, ny, ss).mean(axis=(1, 3))
-            in_sparse = np.minimum(in_sparse, np.maximum(0.0, solid_frac - gf))
-            dense_petg = np.maximum(0.0, solid_frac - gf - in_sparse)
-            gp = dense_petg + (core_infill ** 2) * in_sparse
+        gp = _petg_with_infill(core_zone, gf)
 
     # 体素纤维主导角由向列张量平均值还原：atan2(<sin 2θ>, <cos 2θ>) / 2
     c2m = c2_sub.reshape(nx, ss, ny, ss).mean(axis=(1, 3))
@@ -803,7 +815,8 @@ def _rasterize_layer_2d(poly, is_cfc, xc, yc, n_loops=2, fff_wall=None,
 
 
 def rasterize_cfc_3d(layer_polys, layer_is_cfc, xc, yc, zc, layer_h=None,
-                     n_loops=2, fff_wall=None, cfc_w=None, core_infill=1.0, ss=4):
+                     n_loops=2, fff_wall=None, cfc_w=None, core_infill=1.0, ss=4,
+                     layer_is_solid=None, solid_mask=None, offset_xy=(0.0, 0.0)):
     """
     将逐宏观层多边形与 CFC 走线精确光栅化为 3D 体素数组：
       solid_mask (NX, NY, NZ) bool
@@ -844,11 +857,13 @@ def rasterize_cfc_3d(layer_polys, layer_is_cfc, xc, yc, zc, layer_h=None,
             if poly is None or poly.is_empty:
                 continue
             is_cfc = bool(layer_is_cfc[li])
-            key = (_poly_key(poly), is_cfc)
+            is_solid = bool(layer_is_solid[li]) if layer_is_solid is not None else False
+            key = (_poly_key(poly), is_cfc, is_solid)
             if key not in cache:
                 cache[key] = _rasterize_layer_2d(
                     poly, is_cfc, xc, yc, n_loops=n_loops, fff_wall=fff_wall,
-                    cfc_w=cfc_w, core_infill=core_infill, ss=ss
+                    cfc_w=cfc_w, core_infill=core_infill, ss=ss,
+                    is_solid=is_solid, solid_mask=solid_mask, offset_xy=offset_xy
                 )
             sf, gp, gf, th = cache[key]
             sf_acc += sf / sub_z

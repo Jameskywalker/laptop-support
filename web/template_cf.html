@@ -111,7 +111,7 @@ td.bad { background: var(--bad); color: var(--bad-fg); }
   <div class="panel-box" id="topopt-box" style="display:none">
     <div>
       <h2 style="margin-bottom:4px">最新二维各向异性拓扑与纤维主导方向（已对齐中段断开 / 头尾加载与对称接触）</h2>
-      <div class="note">注：上方 3D 模型与 3D 正交有限元复核表对应已验证的第 3 轮 CAD（verify_cf.json）；下方为最新修复后的二维拓扑结果（cf_topopt.py），供下一轮云端 GPU 三维重构与复核参考。</div>
+      <div class="note">注：上方 3D 模型、连续碳纤走线与 3D 正交有限元复核表均来自当前版 <code>cad_layers.pkl</code> 与云端 RTX 4090 GPU 复核（<code>verify_cf.json</code>）；下方为同步对齐的 2D 各向异性拓扑主骨架结果（<code>cf_topopt.py</code>）。</div>
     </div>
     <div class="topopt-grid" id="topopt-grid"></div>
   </div>
@@ -242,9 +242,9 @@ function init() {
   const rp = rec.parts;
   document.getElementById("recipe-grid").innerHTML = [
     `<div class="recipe-item"><b>打印工艺参数</b><br>设备：<code>${rec.printer}</code> (300×300×245 mm)<br>FFF 喷嘴 <code>${rec.fff_nozzle_mm} mm</code> (微层 ${rec.fff_layer_height_mm} mm, 线宽 ${rec.fff_line_width_mm} mm)<br>CFC 喷嘴 <code>${rec.cfc_nozzle_mm} mm</code> (宏观层 ${rec.cfc_macro_layer_height_mm} mm, 线宽 ${rec.cfc_line_width_mm} mm, ${rec.n_cfc_perimeters} 圈闭环)</div>`,
-    `<div class="recipe-item"><b>支撑 ×2 (9.60 mm / 30 宏观层)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.support.cfc_z_bands)}</code><br>单片重 <code>${rp.support.fiber.total_mass_g} g</code> · X-CCF <code>${rp.support.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.support_cf_left.overhang_mm2} mm²</code></div>`,
-    `<div class="recipe-item"><b>面板 ×1 (跨中 ${rp.panel.H_mid_mm} mm / 端头 16 mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.panel.cfc_z_bands)}</code><br>重 <code>${rp.panel.fiber.total_mass_g} g</code> · X-CCF <code>${rp.panel.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.panel_cf.overhang_mm2} mm²</code></div>`,
-    `<div class="recipe-item"><b>后横梁 ×1 (跨中 ${rp.beam.H_mid_mm} mm / 端头 16 mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.beam.cfc_z_bands)}</code><br>重 <code>${rp.beam.fiber.total_mass_g} g</code> · X-CCF <code>${rp.beam.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.beam_cf.overhang_mm2} mm²</code></div>`,
+    `<div class="recipe-item"><b>支撑 ×2 (${rp.support.T_mm.toFixed(2)} mm / ${rp.support.fiber.n_layers} 宏观层)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.support.cfc_z_bands)}</code><br>单片重 <code>${rp.support.fiber.total_mass_g} g</code> · X-CCF <code>${rp.support.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.support_cf_left.overhang_mm2} mm²</code></div>`,
+    `<div class="recipe-item"><b>面板 ×1 (跨中 ${rp.panel.H_mid_mm} mm / 端头 ${rp.panel.H_joint_mm} mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.panel.cfc_z_bands)}</code><br>重 <code>${rp.panel.fiber.total_mass_g} g</code> · X-CCF <code>${rp.panel.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.panel_cf.overhang_mm2} mm²</code></div>`,
+    `<div class="recipe-item"><b>后横梁 ×1 (跨中 ${rp.beam.H_mid_mm} mm / 端头 ${rp.beam.H_joint_mm} mm)</b><br>CFC 强化区 (Z)：<code>${JSON.stringify(rp.beam.cfc_z_bands)}</code><br>重 <code>${rp.beam.fiber.total_mass_g} g</code> · X-CCF <code>${rp.beam.fiber.xccf_length_m} m</code> · 悬空 <code>${rec.stl.beam_cf.overhang_mm2} mm²</code></div>`,
   ].join("");
 
   const topopt = DATA.topopt || {};

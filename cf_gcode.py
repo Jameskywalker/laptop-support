@@ -558,14 +558,14 @@ class FibreSeekerGCodeWriter:
         self.emit("; Cutting completed.")
         self.emit(f"G1 F{sp['f_v_retract']} V-1 ; Retract")
         self.f_cur = int(round(sp["f_v_retract"]))
-        # 终点顺向沿前段轮廓继续无挤出滑行熨平 iron_len (7.4 mm)，绝不倒钩活尾或撞墙
-        if is_prime or iron_pts is None or len(iron_pts) < 2:
+        # 终点顺向沿前段轮廓继续无挤出滑行熨平 iron_len (7.4 mm)，仅首层引导线允许直线回退，正件无安全候选则直接跳过
+        if is_prime:
             t_end = sub[-1][4]
             p_iron, _ = _clip_ray_to_bed(prev_nozzle_end, prev_nozzle_end + sp["iron_len"] * t_end)
             if p_iron is not None and math.hypot(float(p_iron[0] - prev_nozzle_end[0]),
                                                  float(p_iron[1] - prev_nozzle_end[1])) > 1e-3:
                 self._travel(x=p_iron[0], y=p_iron[1], f=sp["f_fiber_iron"])
-        else:
+        elif iron_pts is not None and len(iron_pts) >= 2:
             rem = float(sp["iron_len"])
             cur_ir = prev_nozzle_end.copy()
             ir_diffs = np.diff(np.asarray(iron_pts, dtype=np.float64), axis=0)
@@ -639,7 +639,7 @@ class FibreSeekerGCodeWriter:
 
     def write_layer(self, layer_idx, z_top, lh, poly, is_cfc=False, is_solid_skin=False,
                     core_infill=0.20, infill_angle=45.0, n_loops=2, is_first_fiber=False,
-                    solid_mask=None, prev_is_sparse=False):
+                    solid_mask=None, prev_is_sparse=False, poly_cad=None, bed_xform=None):
         sp = self.spec
         scale_h = lh / sp["lh"]
         self.emit(f"; MACROLAYER:{layer_idx} [{z_top:.2f}]")
@@ -667,8 +667,9 @@ class FibreSeekerGCodeWriter:
         e_inf = sp["e_infill_per_mm"] * scale_h
 
         # 几何路径与填充缓存（支撑/面板/横梁大量连续同层几何共用，大幅加速切片）
-        ckey = (CF._poly_key(poly), CF._poly_key(solid_mask), bool(is_cfc), bool(is_solid_skin),
-                round(float(core_infill), 3), round(float(infill_angle) % 180.0, 1), int(n_loops))
+        ckey = (CF._poly_key(poly), CF._poly_key(poly_cad), bed_xform, CF._poly_key(solid_mask),
+                bool(is_cfc), bool(is_solid_skin), round(float(core_infill), 3),
+                round(float(infill_angle) % 180.0, 1), int(n_loops))
         if ckey not in self._geom_cache:
             w_off0 = 0.5 * sp["fff_wall_w"]
             w_off1 = 1.5 * sp["fff_wall_w"]
@@ -677,10 +678,33 @@ class FibreSeekerGCodeWriter:
             ret_wall_loops = []
             fiber_res = None
             if is_cfc:
-                fiber_res = CF.spiralize_cfc_tracks(poly, n_loops=n_loops,
-                                                    outer_plastic_w=sp["outer_walls"] * sp["fff_wall_w"],
-                                                    cfc_w=sp["cfc_w"],
-                                                    min_track_len=sp["min_track_len"])
+                if poly_cad is not None and bed_xform is not None:
+                    mir_y, x_dx, x_dy = bed_xform
+                    raw_res = CF.spiralize_cfc_tracks(poly_cad, n_loops=n_loops,
+                                                      outer_plastic_w=sp["outer_walls"] * sp["fff_wall_w"],
+                                                      cfc_w=sp["cfc_w"],
+                                                      min_track_len=sp["min_track_len"])
+                    tracks_xf = []
+                    for tr in raw_res["tracks"]:
+                        tr2 = dict(tr)
+                        tr2["pts"] = _apply_xform_pts(tr["pts"], mir_y, x_dx, x_dy)
+                        if tr.get("iron_pts") is not None:
+                            tr2["iron_pts"] = _apply_xform_pts(tr["iron_pts"], mir_y, x_dx, x_dy)
+                        tracks_xf.append(tr2)
+                    ch_p = _apply_xform_geom(raw_res["channel_poly"], mir_y, x_dx, x_dy)
+                    nz_p = _apply_xform_geom(raw_res.get("nozzle_poly"), mir_y, x_dx, x_dy)
+                    fiber_res = dict(
+                        tracks=tracks_xf,
+                        channel_poly=ch_p.buffer(0) if (ch_p is not None and not ch_p.is_empty) else ch_p,
+                        nozzle_poly=nz_p.buffer(0) if (nz_p is not None and not nz_p.is_empty) else nz_p,
+                        dropped=raw_res["dropped"],
+                        total_len_mm=raw_res["total_len_mm"],
+                    )
+                else:
+                    fiber_res = CF.spiralize_cfc_tracks(poly, n_loops=n_loops,
+                                                        outer_plastic_w=sp["outer_walls"] * sp["fff_wall_w"],
+                                                        cfc_w=sp["cfc_w"],
+                                                        min_track_len=sp["min_track_len"])
                 core_zone = poly.buffer(-sp["outer_walls"] * sp["fff_wall_w"], join_style=1, quad_segs=24)
                 if not fiber_res["channel_poly"].is_empty:
                     excl = fiber_res["channel_poly"].buffer(0.15, join_style=1)
@@ -820,6 +844,8 @@ def generate_gcode(layers, out_path, n_loops=2):
             is_first_fiber=l.get("is_first_fiber", False),
             solid_mask=l.get("solid_mask"),
             prev_is_sparse=l.get("prev_is_sparse", False),
+            poly_cad=l.get("poly_cad"),
+            bed_xform=l.get("bed_xform"),
         )
     w.write_footer()
     with open(out_path, "w", encoding="utf-8") as f:
@@ -827,24 +853,48 @@ def generate_gcode(layers, out_path, n_loops=2):
     return tot_tracks, len(w.lines)
 
 
-def _center_on_bed(polys, solid_mask=None):
-    """将零件多边形组（与实心接口掩膜）外包框中心平移到 FibreSeeker 3 热床中心 (152.5, 152.5)。"""
+def _apply_xform_pts(pts, mirror_y=False, dx=0.0, dy=0.0):
+    arr = np.asarray(pts, dtype=np.float64)
+    if arr.size == 0:
+        return arr
+    out = arr.copy()
+    if mirror_y:
+        out[:, 1] = -out[:, 1]
+    out[:, 0] += float(dx)
+    out[:, 1] += float(dy)
+    return out
+
+
+def _apply_xform_geom(geom, mirror_y=False, dx=0.0, dy=0.0):
+    if geom is None or geom.is_empty:
+        return geom
+    g = affinity.scale(geom, 1.0, -1.0, origin=(0.0, 0.0)) if mirror_y else geom
+    return affinity.translate(g, float(dx), float(dy))
+
+
+def _center_on_bed(polys, solid_mask=None, mirror_y=False):
+    """将标准 CAD 多边形组（按需 Y 镜像后）刚体平移到 FibreSeeker 3 热床中心 (152.5, 152.5)，返回刚体变换。"""
     sp = CP.ROCKET_SPEC
     cx_b, cy_b = sp["bed_center"]
-    bxs = np.array([p.bounds for p in polys if p is not None and not p.is_empty])
+    mir = bool(mirror_y)
+    polys_m = [affinity.scale(p, 1.0, -1.0, origin=(0.0, 0.0)) if (mir and p is not None and not p.is_empty) else p
+               for p in polys]
+    mask_m = _apply_xform_geom(solid_mask, mir, 0.0, 0.0)
+    bxs = np.array([p.bounds for p in polys_m if p is not None and not p.is_empty])
     mnx, mny = float(bxs[:, 0].min()), float(bxs[:, 1].min())
     mxx, mxy = float(bxs[:, 2].max()), float(bxs[:, 3].max())
-    dx, dy = cx_b - 0.5 * (mnx + mxx), cy_b - 0.5 * (mny + mxy)
-    polys_bed = [orient(affinity.translate(p, dx, dy), 1.0) for p in polys]
-    mask_bed = affinity.translate(solid_mask, dx, dy) if (solid_mask is not None and not solid_mask.is_empty) else None
-    return polys_bed, mask_bed
+    dx, dy = float(cx_b - 0.5 * (mnx + mxx)), float(cy_b - 0.5 * (mny + mxy))
+    polys_bed = [orient(affinity.translate(p, dx, dy), 1.0) if (p is not None and not p.is_empty) else p
+                 for p in polys_m]
+    mask_bed = affinity.translate(mask_m, dx, dy) if (mask_m is not None and not mask_m.is_empty) else None
+    return polys_bed, mask_bed, (mir, dx, dy)
 
 
-def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap, solid_mask=None):
+def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap, solid_mask=None, mirror_y=False):
     sp = CP.ROCKET_SPEC
-    polys_bed, mask_bed = _center_on_bed(polys, solid_mask=solid_mask)
+    polys_bed, mask_bed, bed_xform = _center_on_bed(polys, solid_mask=solid_mask, mirror_y=mirror_y)
     n = len(polys_bed)
-    areas = [float(p.area) for p in polys_bed]
+    solid_arr = CF.compute_solid_layers(polys, n_cap)
     first_cfc_k = next((i for i, flg in enumerate(is_cfc_arr) if flg), None)
     out = []
     z_cur = 0.0
@@ -856,9 +906,7 @@ def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap, solid_mask=None):
         else:
             lh = sp["lh"]
         z_cur = round(z_cur + lh, 3)
-        # 底层、顶层以及所有台阶露出表面保持实心封口
-        exposed_top = any(k + m < n and areas[k + m] < areas[k] - 1.0 for m in range(1, n_cap + 1))
-        is_solid = (k < n_cap) or (k >= n - n_cap) or exposed_top
+        is_solid = bool(solid_arr[k])
         prev_is_sparse = (
             (k > 0)
             and (not out[-1]["is_solid"])
@@ -870,8 +918,10 @@ def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap, solid_mask=None):
             z=z_cur,
             lh=lh,
             poly=polys_bed[k],
+            poly_cad=polys[k],
+            bed_xform=bed_xform,
             is_cfc=bool(is_cfc_arr[k]),
-            is_solid=bool(is_solid),
+            is_solid=is_solid,
             core_infill=float(core_infill),
             angle=45.0 if ((k + 1) % 2 == 0) else 135.0,
             is_first_fiber=(k == first_cfc_k),
@@ -890,9 +940,7 @@ def build_stand_gcodes(cad_pkl="out/desk40/cf/cad/cad_layers.pkl", out_dir="out/
     n_loops = cad["n_loops"]
 
     sup_left_polys = cad["sup_layers"]
-    sup_right_polys = [orient(affinity.scale(p, 1.0, -1.0, origin=(0.0, 0.0)), 1.0) for p in sup_left_polys]
     sup_mask_l = cad.get("sup_solid_mask")
-    sup_mask_r = affinity.scale(sup_mask_l, 1.0, -1.0, origin=(0.0, 0.0)) if sup_mask_l is not None else None
     pan_mask = cad.get("pan_solid_mask")
     bm_mask = cad.get("bm_solid_mask")
 
@@ -904,10 +952,10 @@ def build_stand_gcodes(cad_pkl="out/desk40/cf/cad/cad_layers.pkl", out_dir="out/
     clip_layers = _layers_from_cad([clip_union] * 21, np.zeros(21, dtype=bool), core_infill=1.0, n_cap=21)
 
     jobs = [
-        ("support_cf_left", _layers_from_cad(sup_left_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP, sup_mask_l), True),
-        ("support_cf_right", _layers_from_cad(sup_right_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP, sup_mask_r), True),
-        ("panel_cf", _layers_from_cad(cad["pan_layers"], cad["pan_cfc"], CP.PANEL_CORE_INFILL, CP.PANEL_CFC_CAP, pan_mask), True),
-        ("beam_cf", _layers_from_cad(cad["bm_layers"], cad["bm_cfc"], CP.BEAM_CORE_INFILL, CP.BEAM_CFC_CAP, bm_mask), True),
+        ("support_cf_left", _layers_from_cad(sup_left_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP, sup_mask_l, mirror_y=False), True),
+        ("support_cf_right", _layers_from_cad(sup_left_polys, cad["sup_cfc"], CP.SUP_CORE_INFILL, CP.SUP_CFC_CAP, sup_mask_l, mirror_y=True), True),
+        ("panel_cf", _layers_from_cad(cad["pan_layers"], cad["pan_cfc"], CP.PANEL_CORE_INFILL, CP.PANEL_CFC_CAP, pan_mask, mirror_y=False), True),
+        ("beam_cf", _layers_from_cad(cad["bm_layers"], cad["bm_cfc"], CP.BEAM_CORE_INFILL, CP.BEAM_CFC_CAP, bm_mask, mirror_y=False), True),
         ("clip_cf_x6", clip_layers, False),
     ]
 

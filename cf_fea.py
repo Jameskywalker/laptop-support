@@ -896,7 +896,8 @@ class OrthoGPUFE:
 
 # ======================= 支撑 17 工况全复核（对比 PETG 基线） =======================
 def verify_support_cf(layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
-                      hxy=0.8, dz=CP.CFC_LH, ref_verify_path=f"{P.OUT_DIR}/model_noinfill_clampfillrev_lv020_oct_spline/verify.json"):
+                      hxy=0.8, dz=CP.CFC_LH, n_cap=CP.SUP_CFC_CAP, solid_mask=None,
+                      ref_verify_path=f"{P.OUT_DIR}/model_noinfill_clampfillrev_lv020_oct_spline/verify.json"):
     t0 = time.time()
     NT = int(round(CP.T_CF / dz))
     assert abs(NT * dz - CP.T_CF) < 1e-6
@@ -909,20 +910,16 @@ def verify_support_cf(layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
     yc = (np.arange(NY) + 0.5) * hxy
     zc = (np.arange(NZ) + 0.5) * dz
 
+    if solid_mask is None:
+        solid_mask = shapely.unary_union([
+            P.joint_rect(P.BEAM_W + 2 * CP.CLAMP_WALL_CF + 2.0, P.BEAM_H + 2 * CP.CLAMP_WALL_CF + 2.0, j)
+            for j in P.JOINTS
+        ]).buffer(0)
+    layer_is_solid = CF.compute_solid_layers(layer_polys, n_cap)
     vox = CF.rasterize_cfc_3d(layer_polys, layer_is_cfc, xc, yc, zc, layer_h=dz,
-                              n_loops=n_loops, core_infill=core_infill, ss=4)
+                              n_loops=n_loops, core_infill=core_infill, ss=4,
+                              layer_is_solid=layer_is_solid, solid_mask=solid_mask)
     solid = vox["solid"]
-
-    # 夹头与固定贴合条在芯层仍保持 100% 实心，不打稀疏填充（含 CFC 层的非纤维基体区一并实心对齐 G-code）
-    if core_infill < 0.999:
-        jnt_pre = shapely.contains_xy(shapely.unary_union([CP.cf_joint_clamps(j) for j in P.JOINTS]),
-                                      xc[:, None], yc[None, :]) & solid[:, :, :NT].any(axis=2)
-        for k_ in range(NT):
-            vox["gp"][:, :, k_] = np.where(
-                jnt_pre,
-                np.maximum(0.0, vox["solid_frac"][:, :, k_] - vox["gf"][:, :, k_]),
-                vox["gp"][:, :, k_],
-            )
 
     # 边界条件与载荷（严格对齐 topopt3d_noinfill.py 物理载荷值，适应新厚度 T_CF 与插指位置）
     IN, JN = np.meshgrid(np.arange(NX + 1), np.arange(NY + 1), indexing="ij")
@@ -1117,13 +1114,15 @@ def verify_support_cf(layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
 
 # ======================= 面板 / 后横梁 11 工况非线性单向接触复核 =======================
 def verify_link_cf(part, layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
-                   hxy=1.0, dz=2.0 * CP.CFC_LH):
+                   hxy=1.0, dz=2.0 * CP.CFC_LH, n_cap=None, solid_mask=None):
     t0 = time.time()
     H_full = CP.H_LINK_JOINT
     NT = int(round(H_full / dz))
     assert abs(NT * dz - H_full) < 1e-6
     NZ = -(-NT // 16) * 16
     mult = 32
+    if n_cap is None:
+        n_cap = CP.PANEL_CFC_CAP if part == "panel" else CP.BEAM_CFC_CAP
 
     lay = L3.part_layout(part, H=max(P.BEAM_W, H_full), width=50.0 if part == "beam" else None)
     VC, VLEN, V0, joints = lay["VC"], lay["VLEN"], lay["V0"], lay["joints"]
@@ -1144,22 +1143,18 @@ def verify_link_cf(part, layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
     vn = v0 + np.arange(NY + 1) * hxy
     zn = np.arange(NZ + 1) * dz
 
-    # 把打印坐标（中心在 X=0, Y=0）平移到体素优化坐标（X + HALF + UE, Y + V0）
-    shifted_polys = [affinity.translate(p, HALF + UE, V0) if (p is not None and not p.is_empty) else p
-                     for p in layer_polys]
-    vox = CF.rasterize_cfc_3d(shifted_polys, layer_is_cfc, xc, yc, zc, layer_h=CP.CFC_LH,
-                              n_loops=n_loops, core_infill=core_infill, ss=4)
+    if solid_mask is None:
+        solid_mask = shapely.union(
+            box(-HALF - UE - 5.0, -VLEN, -HALF + 3.0, VLEN),
+            box(HALF - 3.0, -VLEN, HALF + UE + 5.0, VLEN),
+        )
+    layer_is_solid = CF.compute_solid_layers(layer_polys, n_cap)
+    # 在标准 CAD 坐标（中心 X=0, Y=0）规划纤维，并用 offset_xy=(HALF+UE, V0) 映射到体素优化坐标系
+    vox = CF.rasterize_cfc_3d(layer_polys, layer_is_cfc, xc, yc, zc, layer_h=CP.CFC_LH,
+                              n_loops=n_loops, core_infill=core_infill, ss=4,
+                              layer_is_solid=layer_is_solid, solid_mask=solid_mask,
+                              offset_xy=(HALF + UE, V0))
     solid = vox["solid"]
-
-    # 端头插指与台肩保持 100% 实心，仅跨中非纤维核心区做稀疏填充（含 CFC 层的端头基体区一并实心对齐 G-code）
-    if core_infill < 0.999:
-        end_mask = ((xc < UE + 3.0) | (xc > UE + L - 3.0))[:, None] & np.ones((1, NY), bool)
-        for k_ in range(NT):
-            vox["gp"][:, :, k_] = np.where(
-                end_mask,
-                np.maximum(0.0, vox["solid_frac"][:, :, k_] - vox["gf"][:, :, k_]),
-                vox["gp"][:, :, k_],
-            )
 
     # 识别接口接触点（台肩、槽壁、槽顶、槽底、卡子腿）
     BH2 = P.BEAM_H / 2
