@@ -19,6 +19,7 @@ import numpy as np
 import shapely
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon, box
 from shapely import affinity
+import shapely.prepared
 from shapely.geometry.polygon import orient
 import trimesh
 
@@ -54,7 +55,7 @@ def _lines_from_geom(geom):
 
 
 def rectilinear_infill(region, spacing, angle_deg=45.0):
-    """在任意多边形 region 内生成倾斜 angle_deg 方向的往复连线填充轨迹列表 [np.ndarray(M,2), ...]。"""
+    """在任意多边形 region 内生成倾斜 angle_deg 方向的最近邻往复连线填充轨迹 [np.ndarray(M,2), ...]。"""
     if region is None or region.is_empty or spacing <= 0:
         return []
     rot = affinity.rotate(region, -angle_deg, origin=(0.0, 0.0))
@@ -62,43 +63,75 @@ def rectilinear_infill(region, spacing, angle_deg=45.0):
     if maxy - miny < 1e-4 or maxx - minx < 1e-4:
         return []
     ys = np.arange(miny + 0.5 * spacing, maxy, spacing)
-    segs = []
-    for idx_y, y in enumerate(ys):
+    raw_segs = []
+    for y in ys:
         scan = LineString([(minx - 1.0, y), (maxx + 1.0, y)])
         clipped = rot.intersection(scan)
-        lines = _lines_from_geom(clipped)
-        lines.sort(key=lambda ls: min(ls.coords[0][0], ls.coords[-1][0]))
-        if idx_y % 2 == 1:
-            lines = [LineString(list(ls.coords)[::-1]) for ls in reversed(lines)]
-        for ls in lines:
-            pts = np.asarray(ls.coords, dtype=np.float64)
-            segs.append(pts)
+        for ls in _lines_from_geom(clipped):
+            if ls.length >= 0.25:
+                c = ls.coords
+                raw_segs.append((np.array(c[0], dtype=np.float64), np.array(c[-1], dtype=np.float64)))
 
-    if not segs:
+    if not raw_segs:
         return []
 
-    # 合并可在 region 内部短距离直接过渡的相邻扫描线，减少无谓回抽
-    chains = [segs[0]]
-    max_bridge = max(2.5 * spacing, 2.0)
-    for nxt in segs[1:]:
-        cur = chains[-1]
-        p_end, p_sta = cur[-1], nxt[0]
-        dist = float(np.hypot(p_sta[0] - p_end[0], p_sta[1] - p_end[1]))
-        if dist <= max_bridge and rot.buffer(0.05).contains(LineString([p_end, p_sta])):
-            chains[-1] = np.vstack([cur, nxt])
-        else:
-            chains.append(nxt)
+    n = len(raw_segs)
+    starts = np.array([s[0] for s in raw_segs], dtype=np.float64)
+    ends = np.array([s[1] for s in raw_segs], dtype=np.float64)
+    used = np.zeros(n, dtype=bool)
+    rot_buf_prep = shapely.prepared.prep(rot.buffer(0.08))
+    max_bridge_sq = max(3.5 * spacing, 3.0) ** 2
 
-    # 旋转回世界坐标
+    chains = []
+    cur = [raw_segs[0][0], raw_segs[0][1]]
+    used[0] = True
+    remaining = n - 1
+    while remaining > 0:
+        cur_end = cur[-1]
+        d2_s = np.sum((starts - cur_end) ** 2, axis=1)
+        d2_e = np.sum((ends - cur_end) ** 2, axis=1)
+        d2_min = np.minimum(d2_s, d2_e)
+        d2_min[used] = np.inf
+
+        # 先尝试在 region 内部短距离直接搭桥到最近未访问线段
+        near_idx = np.flatnonzero(d2_min <= max_bridge_sq)
+        bridged = False
+        if len(near_idx) > 0:
+            near_sorted = near_idx[np.argsort(d2_min[near_idx])[:8]]
+            for ci in near_sorted:
+                flip = d2_e[ci] < d2_s[ci]
+                c_start, c_end = (ends[ci], starts[ci]) if flip else (starts[ci], ends[ci])
+                if float(d2_min[ci]) <= 1e-6 or rot_buf_prep.contains(LineString([cur_end, c_start])):
+                    cur.append(c_start)
+                    cur.append(c_end)
+                    used[ci] = True
+                    remaining -= 1
+                    bridged = True
+                    break
+        if not bridged:
+            chains.append(np.asarray(cur, dtype=np.float64))
+            ni = int(np.argmin(d2_min))
+            flip = d2_e[ni] < d2_s[ni]
+            c_start, c_end = (ends[ni], starts[ni]) if flip else (starts[ni], ends[ni])
+            cur = [c_start, c_end]
+            used[ni] = True
+            remaining -= 1
+    chains.append(np.asarray(cur, dtype=np.float64))
+
+    # 旋转回世界坐标并压缩共线重复点
     ca, sa = math.cos(math.radians(angle_deg)), math.sin(math.radians(angle_deg))
     R = np.array([[ca, -sa], [sa, ca]], dtype=np.float64)
     return [c @ R.T for c in chains]
 
 
-def poly_loops_from_offset(geom):
-    """提取多边形（含孔洞）的所有闭合轮廓点列 [(N,2), ...]。"""
+def poly_loops_from_offset(geom, simplify_tol=0.015):
+    """提取简化后多边形（含孔洞）的所有闭合轮廓点列 [(N,2), ...]。"""
     loops = []
     for p in _polys(geom):
+        if simplify_tol > 0:
+            p = p.simplify(simplify_tol, preserve_topology=True)
+            if p.is_empty or p.area <= 1e-6:
+                continue
         p = orient(p, 1.0)
         ext = np.asarray(p.exterior.coords, dtype=np.float64)
         if len(ext) >= 4:
@@ -110,12 +143,74 @@ def poly_loops_from_offset(geom):
     return loops
 
 
-def _subdivide_polyline_segments(pts, ds_max_curve=1.2):
+def _order_loops_nn(loops, cur_xy):
+    """按贪心最近邻排序闭合轮廓，并将每条轮廓滚动到离上一终点最近的顶点出发。"""
+    if len(loops) <= 1:
+        if not loops:
+            return []
+        pts = loops[0]
+        ring = pts[:-1] if np.hypot(pts[0, 0] - pts[-1, 0], pts[0, 1] - pts[-1, 1]) < 1e-5 else pts
+        i0 = int(np.argmin((ring[:, 0] - cur_xy[0]) ** 2 + (ring[:, 1] - cur_xy[1]) ** 2))
+        r = np.roll(ring, -i0, axis=0)
+        return [np.vstack([r, r[0:1]])]
+    rem = list(loops)
+    out = []
+    cx, cy = float(cur_xy[0]), float(cur_xy[1])
+    while rem:
+        best_i, best_d2, best_roll = 0, float("inf"), 0
+        for i, pts in enumerate(rem):
+            ring = pts[:-1] if np.hypot(pts[0, 0] - pts[-1, 0], pts[0, 1] - pts[-1, 1]) < 1e-5 else pts
+            d2 = (ring[:, 0] - cx) ** 2 + (ring[:, 1] - cy) ** 2
+            j = int(np.argmin(d2))
+            if float(d2[j]) < best_d2:
+                best_d2 = float(d2[j])
+                best_i = i
+                best_roll = j
+        pts = rem.pop(best_i)
+        ring = pts[:-1] if np.hypot(pts[0, 0] - pts[-1, 0], pts[0, 1] - pts[-1, 1]) < 1e-5 else pts
+        r = np.roll(ring, -best_roll, axis=0)
+        out.append(np.vstack([r, r[0:1]]))
+        cx, cy = float(r[0, 0]), float(r[0, 1])
+    return out
+
+
+def _order_chains_nn(chains, cur_xy):
+    """按贪心最近邻排序开链（可翻转方向以衔接最近端点）。"""
+    if len(chains) <= 1:
+        return list(chains)
+    rem = list(chains)
+    out = []
+    cx, cy = float(cur_xy[0]), float(cur_xy[1])
+    while rem:
+        best_i, best_d2, best_flip = 0, float("inf"), False
+        for i, ch in enumerate(rem):
+            d_s = (ch[0, 0] - cx) ** 2 + (ch[0, 1] - cy) ** 2
+            d_e = (ch[-1, 0] - cx) ** 2 + (ch[-1, 1] - cy) ** 2
+            if d_s < best_d2:
+                best_d2, best_i, best_flip = d_s, i, False
+            if d_e < best_d2:
+                best_d2, best_i, best_flip = d_e, i, True
+        ch = rem.pop(best_i)
+        if best_flip:
+            ch = ch[::-1]
+        out.append(ch)
+        cx, cy = float(ch[-1, 0]), float(ch[-1, 1])
+    return out
+
+
+def _subdivide_polyline_segments(pts, simplify_tol=0.015):
     """
-    将连续纤维多段线转换为精细弧长分段列表，标出直线段与曲线段。
+    简化共线微段后提取连续纤维弧长分段列表，仅在真实小半径转弯/折角处标记曲线降速，长直线段全速跑 F1800。
     返回 [(p0, p1, seg_len, tangent, is_curve), ...] 与总弧长 L_tot。
     """
-    p = np.asarray(pts, dtype=np.float64)
+    raw = np.asarray(pts, dtype=np.float64)
+    if len(raw) >= 2 and simplify_tol > 0:
+        ls = LineString(raw).simplify(simplify_tol, preserve_topology=False)
+        p = np.asarray(ls.coords, dtype=np.float64)
+        if len(p) < 2:
+            p = raw
+    else:
+        p = raw
     diffs = np.diff(p, axis=0)
     lens = np.hypot(diffs[:, 0], diffs[:, 1])
     keep = lens > 1e-5
@@ -129,10 +224,14 @@ def _subdivide_polyline_segments(pts, ds_max_curve=1.2):
     n = len(lens)
     is_curve = np.zeros(n, dtype=bool)
     for i in range(n):
-        d_prev = 0.0 if i == 0 else math.acos(max(-1.0, min(1.0, float(np.dot(tang[i - 1], tang[i])))))
-        d_next = 0.0 if i == n - 1 else math.acos(max(-1.0, min(1.0, float(np.dot(tang[i], tang[i + 1])))))
-        if lens[i] < max(ds_max_curve, 1.8) or max(d_prev, d_next) > math.radians(1.5):
-            is_curve[i] = True
+        if lens[i] >= 2.5:
+            is_curve[i] = False
+        else:
+            d_prev = 0.0 if i == 0 else math.acos(max(-1.0, min(1.0, float(np.dot(tang[i - 1], tang[i])))))
+            d_next = 0.0 if i == n - 1 else math.acos(max(-1.0, min(1.0, float(np.dot(tang[i], tang[i + 1])))))
+            theta = max(d_prev, d_next)
+            r_est = lens[i] / max(theta, 1e-4)
+            is_curve[i] = (r_est < 12.0) or (theta > math.radians(6.0))
 
     segs = [(p0s[i], p1s[i], float(lens[i]), tang[i], bool(is_curve[i])) for i in range(n)]
     return segs, float(lens.sum())
@@ -197,11 +296,13 @@ class FibreSeekerGCodeWriter:
     def _plastic_retract(self):
         if not self.e_retracted:
             self.emit(f"G1 F{self.spec['f_e_retract']} E-1.00000 ; Retract")
+            self.f_cur = int(round(self.spec["f_e_retract"]))
             self.e_retracted = True
 
     def _plastic_unretract(self):
         if self.e_retracted:
             self.emit(f"G1 F{self.spec['f_e_retract']} E1.00000 ; Extrude restart")
+            self.f_cur = int(round(self.spec["f_e_retract"]))
             self.e_retracted = False
 
     def switch_to_t0(self, z_cur, initial=False):
@@ -344,12 +445,14 @@ class FibreSeekerGCodeWriter:
         if not is_prime:
             self._travel(z=z + sp["z_hop_fiber"], f=sp["f_z"])
         self.emit(f"G1 F{sp['f_u_restart']} U{int(round(sp['fiber_restart_len']))} ; Extrude restart")
+        self.f_cur = int(round(sp["f_u_restart"]))
         self._travel(x=p_start[0], y=p_start[1], z=z, f=sp["f_travel"])
         if self.t0_needs_v4:
             self.emit(f"G1 F{sp['f_v_retract']} V4 ; Extrude restart")
             self.t0_needs_v4 = False
         else:
             self.emit(f"G1 F{sp['f_v_retract']} ; Extrude restart")
+        self.f_cur = int(round(sp["f_v_retract"]))
         self.emit("G4 P0")
         self.emit(f"; SEAM Fiber at X{p_start[0]:.3f} Y{p_start[1]:.3f} Z{z:.3f}")
         self.emit(f"; LINE_WIDTH: {sp['cfc_w']:g}")
@@ -421,6 +524,7 @@ class FibreSeekerGCodeWriter:
         assert cut_done, "纤维轨道未触发 M2800 切刀！"
         self.emit("; Cutting completed.")
         self.emit(f"G1 F{sp['f_v_retract']} V-1 ; Retract")
+        self.f_cur = int(round(sp["f_v_retract"]))
         # 终点沿闭环或切向无挤出熨平 iron_len (7.4 mm)，并夹限在热床安全区内
         t_end = sub[-1][4]
         p_iron = prev_nozzle_end + sp["iron_len"] * t_end
@@ -435,17 +539,29 @@ class FibreSeekerGCodeWriter:
         if len(p) < 2:
             return
         dist_jump = float(np.hypot(p[0, 0] - self.x, p[0, 1] - self.y))
-        if dist_jump > 1.5 or abs(self.z - z) > 1e-5:
-            if dist_jump > 1.5 and self.tool == "T1":
+        z_diff = abs(self.z - z) > 1e-5
+        if dist_jump > 1e-3 or z_diff:
+            if dist_jump > 2.0 and self.tool == "T1":
                 self._plastic_retract()
+            if (dist_jump > 2.5 or z_diff) and (dist_jump > 2.0 or abs(self.z - z) > 0.05):
                 self._travel(z=z + sp["z_hop_plastic"], f=sp["f_z"], cmd="G0")
-            self._travel(x=p[0, 0], y=p[0, 1], f=sp["f_travel"], cmd="G0")
-            self._travel(z=z, f=sp["f_z"], cmd="G0")
+                self._travel(x=p[0, 0], y=p[0, 1], f=sp["f_travel"], cmd="G0")
+                self._travel(z=z, f=sp["f_z"], cmd="G0")
+            elif dist_jump > 1e-3:
+                self._travel(x=p[0, 0], y=p[0, 1], f=sp["f_travel"], cmd="G0")
+                if z_diff:
+                    self._travel(z=z, f=sp["f_z"], cmd="G0")
+            elif z_diff:
+                self._travel(z=z, f=sp["f_z"], cmd="G0")
         self._plastic_unretract()
 
         seq = np.vstack([p, p[0:1]]) if (closed and np.hypot(p[0, 0] - p[-1, 0], p[0, 1] - p[-1, 1]) > 1e-5) else p
-        for k in range(1, len(seq)):
-            ds = float(np.hypot(seq[k, 0] - seq[k - 1, 0], seq[k, 1] - seq[k - 1, 1]))
+        last_pt = seq[0]
+        n_seq = len(seq)
+        for k in range(1, n_seq):
+            ds = float(np.hypot(seq[k, 0] - last_pt[0], seq[k, 1] - last_pt[1]))
+            if ds < 0.015 and k < n_seq - 1:
+                continue
             if ds <= 1e-5:
                 continue
             de = ds * e_per_mm
@@ -453,10 +569,11 @@ class FibreSeekerGCodeWriter:
             if f_str:
                 self.f_cur = f_print
             self.emit(f"G1 X{seq[k, 0]:.3f} Y{seq[k, 1]:.3f} E{de:.5f}{f_str}")
-        self.x, self.y, self.z = float(seq[-1, 0]), float(seq[-1, 1]), float(z)
+            last_pt = seq[k]
+        self.x, self.y, self.z = float(last_pt[0]), float(last_pt[1]), float(z)
 
     def write_layer(self, layer_idx, z_top, lh, poly, is_cfc=False, is_solid_skin=False,
-                    core_infill=0.20, infill_angle=45.0, n_loops=2):
+                    core_infill=0.20, infill_angle=45.0, n_loops=2, is_first_fiber=False):
         sp = self.spec
         scale_h = lh / sp["lh"]
         self.emit(f"; MACROLAYER:{layer_idx} [{z_top:.2f}]")
@@ -507,9 +624,7 @@ class FibreSeekerGCodeWriter:
                 inf_chains = rectilinear_infill(infill_region, sp["fff_solid_w"], angle_deg=infill_angle)
             else:
                 step = sp["fff_infill_w"] / max(core_infill, 0.05)
-                inf_chains = []
-                for ang in (infill_angle, infill_angle + 90.0):
-                    inf_chains.extend(rectilinear_infill(infill_region, step, angle_deg=ang))
+                inf_chains = rectilinear_infill(infill_region, step, angle_deg=infill_angle)
             self._geom_cache[ckey] = (inner_wall_loops, outer_wall_loops, ret_wall_loops, inf_chains, fiber_res)
 
         inner_wall_loops, outer_wall_loops, ret_wall_loops, inf_chains, fiber_res = self._geom_cache[ckey]
@@ -518,29 +633,30 @@ class FibreSeekerGCodeWriter:
         self.emit("M204 S3000")
         self.emit(f"; LINE_WIDTH: {sp['fff_wall_w']:g}")
         self.emit(f"; ENTITY_LINE_HEIGHT: {lh:g}")
-        for lp in inner_wall_loops:
+        for lp in _order_loops_nn(inner_wall_loops, (self.x, self.y)):
             self._emit_plastic_chain(lp, z_top, e_wall, sp["f_wall_inner"], closed=True)
-        for lp in ret_wall_loops:
+        for lp in _order_loops_nn(ret_wall_loops, (self.x, self.y)):
             self._emit_plastic_chain(lp, z_top, e_wall, sp["f_wall_inner"], closed=True)
 
         # 最外表面墙 Inset 0
         self.emit("; Inset 0 start ")
         self.emit("M204 S2000")
-        for lp in outer_wall_loops:
+        for lp in _order_loops_nn(outer_wall_loops, (self.x, self.y)):
             self._emit_plastic_chain(lp, z_top, e_wall, sp["f_wall_outer"], closed=True)
 
         # 内部塑料填充（顶/底实心表皮 100%，芯层按 core_infill）
+        ordered_inf = _order_chains_nn(inf_chains, (self.x, self.y))
         if is_solid_skin:
             self.emit("; Solid infill start ")
             self.emit("M204 S5000")
             self.emit(f"; LINE_WIDTH: {sp['fff_solid_w']:g}")
-            for ch in inf_chains:
+            for ch in ordered_inf:
                 self._emit_plastic_chain(ch, z_top, e_solid, sp["f_solid"], closed=False)
         else:
             self.emit("; Cellular infill start ")
             self.emit("M204 S5000")
             self.emit(f"; LINE_WIDTH: {sp['fff_infill_w']:g}")
-            for ch in inf_chains:
+            for ch in ordered_inf:
                 self._emit_plastic_chain(ch, z_top, e_inf, sp["f_infill"], closed=False)
 
         # 切换至 T0 打印当前层的连续纤维轨
@@ -549,9 +665,10 @@ class FibreSeekerGCodeWriter:
             self.emit("; Inset XF start ")
             self.emit("M204 S3000")
             # 先内孔后外圈，避免外环挡压头（或短环优先锚定）
+            kv_use = sp["v_per_mm_first_fiber"] if is_first_fiber else None
             tracks_sorted = sorted(fiber_res["tracks"], key=lambda t: (0 if t["is_hole"] else 1, t["length"]))
             for tr in tracks_sorted:
-                self.write_fiber_track(tr["pts"], z=z_top, lh=lh)
+                self.write_fiber_track(tr["pts"], z=z_top, lh=lh, kv=kv_use)
         return len(fiber_res["tracks"]) if (is_cfc and fiber_res) else 0
 
     def write_footer(self):
@@ -589,7 +706,8 @@ def build_calib_layers():
         is_solid = (idx <= 3) or (idx >= 10)
         layers.append(dict(idx=idx, z=zt, lh=lh, poly=poly, is_cfc=is_cfc,
                            is_solid=is_solid, core_infill=0.20,
-                           angle=45.0 if (idx % 2 == 0) else 135.0))
+                           angle=45.0 if (idx % 2 == 0) else 135.0,
+                           is_first_fiber=(idx == 4)))
     return layers
 
 
@@ -605,6 +723,7 @@ def generate_gcode(layers, out_path, n_loops=2):
             l["idx"], l["z"], l["lh"], l["poly"],
             is_cfc=l["is_cfc"], is_solid_skin=l["is_solid"],
             core_infill=l["core_infill"], infill_angle=l["angle"], n_loops=n_loops,
+            is_first_fiber=l.get("is_first_fiber", False),
         )
     w.write_footer()
     with open(out_path, "w", encoding="utf-8") as f:
@@ -628,10 +747,16 @@ def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap):
     polys_bed = _center_on_bed(polys)
     n = len(polys_bed)
     areas = [float(p.area) for p in polys_bed]
+    first_cfc_k = next((i for i, flg in enumerate(is_cfc_arr) if flg), None)
     out = []
     z_cur = 0.0
     for k in range(n):
-        lh = sp["first_lh"] if k == 0 else sp["lh"]
+        if k == 0:
+            lh = sp["first_lh"]
+        elif k == first_cfc_k:
+            lh = sp["first_fiber_lh"]
+        else:
+            lh = sp["lh"]
         z_cur = round(z_cur + lh, 3)
         # 底层、顶层以及所有台阶露出表面保持实心封口
         exposed_top = any(k + m < n and areas[k + m] < areas[k] - 1.0 for m in range(1, n_cap + 1))
@@ -645,6 +770,7 @@ def _layers_from_cad(polys, is_cfc_arr, core_infill, n_cap):
             is_solid=bool(is_solid),
             core_infill=float(core_infill),
             angle=45.0 if ((k + 1) % 2 == 0) else 135.0,
+            is_first_fiber=(k == first_cfc_k),
         ))
     return out
 
@@ -706,6 +832,13 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
     in_prime = True
     z_key = None
     r_noz = CP.ROCKET_SPEC["nozzle_contact_r"]
+    cur_f = 1200.0
+    retracts = 0
+    t_t0_s = 0.0
+    t_t1_s = 0.0
+    t_travel_s = 0.0
+    t0_pre_dist = 0.0
+    t0_fast_dist = 0.0
 
     def upd_pos(line):
         nx, ny, nz = cur
@@ -745,11 +878,21 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
                     deposit_segs_by_z.setdefault(z_key, []).extend(tr["d_segs"])
                 tr = None
             elif l.startswith("G0 ") or l.startswith("G1 "):
+                fv = gval(l, "F")
+                if fv is not None:
+                    cur_f = fv
                 nx, ny, nz = upd_pos(l)
                 if "X" in l or "Y" in l:
                     assert 5.0 <= nx <= 300.0 and 5.0 <= ny <= 300.0, f"坐标越界: {l}"
                 ds = math.hypot(nx - cur[0], ny - cur[1])
+                d3 = math.hypot(ds, nz - cur[2])
+                dt = d3 / max(cur_f / 60.0, 0.1) if d3 > 0 else 0.0
                 u, v = gval(l, "U"), gval(l, "V")
+                if not in_prime:
+                    if l.startswith("G1 ") and ds > 1e-5 and (u is not None or v is not None):
+                        t_t0_s += dt
+                    elif d3 > 1e-5:
+                        t_travel_s += dt
                 if l.startswith("G1 ") and ds > 1e-5 and (u is not None or v is not None):
                     tr["n_segs"].append(LineString([(cur[0], cur[1]), (nx, ny)]))
                     if ds >= 0.03:
@@ -761,18 +904,35 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
                         tr["pre_L"] += ds
                         tr["pre_U"] += (u or 0.0)
                         tr["pre_V"] += (v or 0.0)
+                        if not tr["prime"]:
+                            t0_pre_dist += ds
+                            if cur_f >= 1799.0:
+                                t0_fast_dist += ds
                     else:
                         tr["post_L"] += ds
                         tr["post_V"] += (v or 0.0)
                 cur = [nx, ny, nz]
                 continue
         if l.startswith("G0 ") or l.startswith("G1 "):
+            fv = gval(l, "F")
+            if fv is not None:
+                cur_f = fv
             nx, ny, nz = upd_pos(l)
             assert 0.0 <= nx <= 305.0 and 0.0 <= ny <= 305.0, f"坐标越界: {l}"
+            ds = math.hypot(nx - cur[0], ny - cur[1])
+            d3 = math.hypot(ds, nz - cur[2])
+            dt = d3 / max(cur_f / 60.0, 0.1) if d3 > 0 else 0.0
             if l.startswith("G1 ") and tool == "T1" and z_key is not None and not in_prime:
                 e = gval(l, "E")
-                if e is not None and e > 0 and math.hypot(nx - cur[0], ny - cur[1]) > 1e-5:
+                if e is not None and e < 0:
+                    retracts += 1
+                if e is not None and e > 0 and ds > 1e-5:
                     plastic_segs_by_z.setdefault(z_key, []).append(LineString([(cur[0], cur[1]), (nx, ny)]))
+                    t_t1_s += dt
+                elif d3 > 1e-5:
+                    t_travel_s += dt
+            elif not in_prime and d3 > 1e-5:
+                t_travel_s += dt
             cur = [nx, ny, nz]
 
     assert len(tracks) >= 1, "未发现 T0 连续纤维轨迹"
@@ -798,6 +958,10 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
         min_noz_sep = min(min_noz_sep, d_noz)
         assert d_dep >= min_sep_mm, f"Z={zk} 实铺纤维与塑料间距过近 ({d_dep:.3f} < {min_sep_mm} mm)"
 
+    t0_f1800_pct = round(100.0 * t0_fast_dist / max(t0_pre_dist, 1e-9), 1)
+    if t0_pre_dist > 500.0:
+        assert t0_f1800_pct >= 30.0, f"T0 预切直线全速占比过低 ({t0_f1800_pct}% < 30%)"
+
     return dict(
         tracks=len(tracks),
         post_cut_len_min=round(min(t["post_L"] for t in tracks), 3),
@@ -805,6 +969,12 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
         min_deposited_sep_mm=round(min_dep_sep, 3) if math.isfinite(min_dep_sep) else None,
         min_nozzle_sep_mm=round(min_noz_sep, 3) if math.isfinite(min_noz_sep) else None,
         total_u_m=round(sum(t["pre_U"] for t in tracks) / 1000.0, 3),
+        retracts=retracts,
+        t0_f1800_pct=t0_f1800_pct,
+        est_motion_min=round((t_t0_s + t_t1_s + t_travel_s) / 60.0, 1),
+        est_t0_min=round(t_t0_s / 60.0, 1),
+        est_t1_min=round(t_t1_s / 60.0, 1),
+        est_travel_min=round(t_travel_s / 60.0, 1),
     )
 
 
