@@ -54,6 +54,25 @@ def _lines_from_geom(geom):
     return out
 
 
+def _clip_ray_to_bed(p0, p1, lo=6.0, hi=299.0):
+    """沿射线 p0 -> p1 精确裁剪至 [lo, hi]^2 打印床内（绝不独立 clamp X/Y 引发 180° 折返）。"""
+    x0, y0 = float(p0[0]), float(p0[1])
+    dx, dy = float(p1[0] - x0), float(p1[1] - y0)
+    if not (lo <= x0 <= hi and lo <= y0 <= hi):
+        return None, 0.0
+    t_max = 1.0
+    for v0, dv in ((x0, dx), (y0, dy)):
+        if abs(dv) < 1e-12:
+            continue
+        if dv > 0.0:
+            t_max = min(t_max, (hi - v0) / dv)
+        else:
+            t_max = min(t_max, (lo - v0) / dv)
+    if t_max <= 1e-4:
+        return None, 0.0
+    return np.array([x0 + t_max * dx, y0 + t_max * dy], dtype=np.float64), float(t_max)
+
+
 def rectilinear_infill(region, spacing, angle_deg=45.0):
     """在任意多边形 region 内生成倾斜 angle_deg 方向的最近邻往复连线填充轨迹 [np.ndarray(M,2), ...]。"""
     if region is None or region.is_empty or spacing <= 0:
@@ -542,10 +561,10 @@ class FibreSeekerGCodeWriter:
         # 终点顺向沿前段轮廓继续无挤出滑行熨平 iron_len (7.4 mm)，绝不倒钩活尾或撞墙
         if is_prime or iron_pts is None or len(iron_pts) < 2:
             t_end = sub[-1][4]
-            p_iron = prev_nozzle_end + sp["iron_len"] * t_end
-            p_iron[0] = min(max(p_iron[0], 6.0), 299.0)
-            p_iron[1] = min(max(p_iron[1], 6.0), 299.0)
-            self._travel(x=p_iron[0], y=p_iron[1], f=sp["f_fiber_iron"])
+            p_iron, _ = _clip_ray_to_bed(prev_nozzle_end, prev_nozzle_end + sp["iron_len"] * t_end)
+            if p_iron is not None and math.hypot(float(p_iron[0] - prev_nozzle_end[0]),
+                                                 float(p_iron[1] - prev_nozzle_end[1])) > 1e-3:
+                self._travel(x=p_iron[0], y=p_iron[1], f=sp["f_fiber_iron"])
         else:
             rem = float(sp["iron_len"])
             cur_ir = prev_nozzle_end.copy()
@@ -560,20 +579,18 @@ class FibreSeekerGCodeWriter:
                 seg_d = float(np.hypot(np_end[0] - cur_ir[0], np_end[1] - cur_ir[1]))
                 if seg_d <= 1e-5:
                     continue
-                if seg_d >= rem - 1e-5:
-                    p_fin = cur_ir + (rem / seg_d) * (np_end - cur_ir)
-                    p_fin[0] = min(max(p_fin[0], 6.0), 299.0)
-                    p_fin[1] = min(max(p_fin[1], 6.0), 299.0)
-                    self._travel(x=p_fin[0], y=p_fin[1], f=sp["f_fiber_iron"])
-                    rem = 0.0
+                is_last = seg_d >= rem - 1e-5
+                p_target = cur_ir + (rem / seg_d) * (np_end - cur_ir) if is_last else np_end
+                p_clip, t_clip = _clip_ray_to_bed(cur_ir, p_target)
+                if p_clip is None:
                     break
-                np_clamped = np_end.copy()
-                np_clamped[0] = min(max(np_clamped[0], 6.0), 299.0)
-                np_clamped[1] = min(max(np_clamped[1], 6.0), 299.0)
-                self._travel(x=np_clamped[0], y=np_clamped[1], f=sp["f_fiber_iron"])
-                cur_ir = np_clamped
-                rem -= seg_d
-        self.f_cur = sp["f_fiber_iron"]
+                step_d = float(np.hypot(p_clip[0] - cur_ir[0], p_clip[1] - cur_ir[1]))
+                if step_d > 1e-4:
+                    self._travel(x=p_clip[0], y=p_clip[1], f=sp["f_fiber_iron"])
+                    cur_ir = p_clip
+                    rem -= step_d
+                if t_clip < 1.0 - 1e-6 or is_last or rem <= 1e-5:
+                    break
 
     def _emit_plastic_chain(self, pts, z, e_per_mm, f_print, closed=False):
         sp = self.spec
@@ -1164,14 +1181,14 @@ def audit_gcode(path, min_sep_mm=0.50, min_nozzle_sep_mm=0.20):
                 for a_idx in range(len(arc_s) - 2):
                     cand = np.flatnonzero(
                         (s0s - s1s[a_idx] >= 5.0)
-                        & (x1s >= x0s[a_idx] - 0.6) & (x0s <= x1s[a_idx] + 0.6)
-                        & (y1s >= y0s[a_idx] - 0.6) & (y0s <= y1s[a_idx] + 0.6)
+                        & (x1s >= x0s[a_idx] - 0.95) & (x0s <= x1s[a_idx] + 0.95)
+                        & (y1s >= y0s[a_idx] - 0.95) & (y0s <= y1s[a_idx] + 0.95)
                     )
                     la = arc_s[a_idx][2]
                     for b_idx in cand:
                         d_s = float(la.distance(arc_s[b_idx][2]))
                         min_t0_self = min(min_t0_self, d_s)
-                        assert d_s >= 0.45, f"Z={zk} 轨 #{i} 同轨非邻段自重叠过近 ({d_s:.4f} < 0.45 mm)"
+                        assert d_s >= 0.70, f"Z={zk} 轨 #{i} 同轨非邻段自重叠过近 ({d_s:.4f} < 0.70 mm)"
             for j in range(i + 1, len(z_tracks)):
                 d_inter = float(dep_us[i].distance(dep_us[j]))
                 d_np = float(dep_us[i].distance(noz_us[j]))

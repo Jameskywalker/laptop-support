@@ -129,7 +129,7 @@ def extract_cfc_paths(poly, n_loops=2, fff_wall=None, cfc_w=None,
 
     if use_spiral:
         sp = spiralize_cfc_tracks(poly, n_loops=n_loops, outer_plastic_w=fff_wall,
-                                  cfc_w=cfc_w, min_track_len=min_len, ds_curve=max(0.25, min(0.45, ds)))
+                                  cfc_w=cfc_w, min_track_len=min_len, ds_curve=0.35)
         dropped_cnt = len(sp["dropped"])
         dropped_len = float(sum(sp["dropped"]))
         for tr in sp["tracks"]:
@@ -366,26 +366,28 @@ def _extract_forward_iron(ring_pts, start_pt, tail_tan, iron_len=7.4, safe_outer
     """沿着环切向顺向提取长度 >= iron_len 的前向熨平折线（匹配 Rocket Slicer 顺向熨平并避开外墙）。"""
     ring = np.asarray(ring_pts, dtype=np.float64)
     if len(ring) < 3:
-        return np.vstack([start_pt, start_pt + iron_len * tail_tan])
+        return None
     n = len(ring)
     j0 = int(np.argmin(np.hypot(ring[:, 0] - start_pt[0], ring[:, 1] - start_pt[1])))
-    # 沿环正方向找首个落在 start_pt 前方的点（(p - start_pt)·tail_tan > 0.2）
+    # 沿环正方向找首个落在 start_pt 前方的点（0.25 < d <= 3.5 且 (p - start_pt)·tail_tan > 0.5*d）
     cand = None
     for off_i in range(1, n + 1):
         idx = (j0 + off_i) % n
         dv = ring[idx] - start_pt
         d = float(np.hypot(dv[0], dv[1]))
-        if d > 0.25 and float(np.dot(dv / d, tail_tan)) > 0.5:
+        if 0.25 < d <= 3.5 and float(np.dot(dv / d, tail_tan)) > 0.5:
             cand = idx
             break
     if cand is None:
-        return np.vstack([start_pt, start_pt + iron_len * tail_tan])
+        return None
 
+    ring_len = float(np.hypot(np.diff(ring[:, 0], append=ring[0, 0]),
+                              np.diff(ring[:, 1], append=ring[0, 1])).sum())
     out = [start_pt.copy()]
     acc = 0.0
-    need = float(iron_len) + 1.2
+    need = min(float(iron_len) + 1.2, max(0.75 * ring_len, 0.5))
     prev = start_pt
-    for step_i in range(n + 2):
+    for step_i in range(n - 1):
         pt = ring[(cand + step_i) % n]
         d = float(np.hypot(pt[0] - prev[0], pt[1] - prev[1]))
         if d < 1e-4:
@@ -397,10 +399,12 @@ def _extract_forward_iron(ring_pts, start_pt, tail_tan, iron_len=7.4, safe_outer
         out.append(pt.copy())
         acc += d
         prev = pt
+    if len(out) < 2:
+        return None
     pts_ir = _fillet_polyline_corners(np.asarray(out, dtype=np.float64), r_fillet=1.5, angle_deg_thresh=20.0, ds_arc=0.35, closed=False)
     if safe_outer is not None and not safe_outer.is_empty:
         pts_ir = _pull_nozzle_inside(pts_ir, safe_outer, r_noz=r_noz, max_iter=20)
-    return pts_ir
+    return pts_ir if len(pts_ir) >= 2 else None
 
 
 def _pick_seam_index(pts):
@@ -461,8 +465,8 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
     if min_track_len is None:
         min_track_len = spec["min_track_len"]
 
-    # 收集每一圈的 (coords, is_hole, parent_center) 环，采用形态学开运算 r_open=0.42 mm 消除狭缝并保证双侧纤维中心距 >= 0.77 mm
-    r_open = 0.5 * cfc_w + 0.02
+    # 收集每一圈的 (coords, is_hole, parent_center) 环，采用形态学开运算 r_open=0.41 mm 消除狭缝并保证双侧纤维中心距 >= 0.77 mm
+    r_open = 0.5 * cfc_w + 0.01
     rings_by_loop = []
     for k in range(n_loops):
         off = outer_plastic_w + (k + 0.5) * cfc_w
@@ -529,7 +533,7 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
             iron_ring = r0
         else:
             step_gap = max(1.2, 1.5 * cfc_w)
-            r0_trim = _trim_polyline_tail(np.vstack([r0, r0[0:1]]), gap=0.90)
+            r0_trim = _trim_polyline_tail(np.vstack([r0, r0[0:1]]), gap=step_gap + 1.00)
             cur_end = r0_trim[-1]
             pts_list.append(r0_trim)
             iron_ring = r0
@@ -583,6 +587,8 @@ def spiralize_cfc_tracks(poly, n_loops=2, outer_plastic_w=None, cfc_w=None, min_
 
         chan_polys.append(ls_seq.buffer(0.5 * cfc_w, cap_style=1, join_style=1))
         for p_chain in (seq, iron_pts):
+            if p_chain is None or len(p_chain) < 2:
+                continue
             diffs_s = np.diff(p_chain, axis=0)
             lens_s = np.hypot(diffs_s[:, 0], diffs_s[:, 1])
             prev_n_end = None

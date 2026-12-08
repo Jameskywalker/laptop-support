@@ -913,13 +913,16 @@ def verify_support_cf(layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
                               n_loops=n_loops, core_infill=core_infill, ss=4)
     solid = vox["solid"]
 
-    # 夹头与固定贴合条在芯层仍保持 100% 实心，不打稀疏填充
+    # 夹头与固定贴合条在芯层仍保持 100% 实心，不打稀疏填充（含 CFC 层的非纤维基体区一并实心对齐 G-code）
     if core_infill < 0.999:
         jnt_pre = shapely.contains_xy(shapely.unary_union([CP.cf_joint_clamps(j) for j in P.JOINTS]),
                                       xc[:, None], yc[None, :]) & solid[:, :, :NT].any(axis=2)
         for k_ in range(NT):
-            if not layer_is_cfc[k_]:
-                vox["gp"][:, :, k_] = np.where(jnt_pre, vox["solid_frac"][:, :, k_], vox["gp"][:, :, k_])
+            vox["gp"][:, :, k_] = np.where(
+                jnt_pre,
+                np.maximum(0.0, vox["solid_frac"][:, :, k_] - vox["gf"][:, :, k_]),
+                vox["gp"][:, :, k_],
+            )
 
     # 边界条件与载荷（严格对齐 topopt3d_noinfill.py 物理载荷值，适应新厚度 T_CF 与插指位置）
     IN, JN = np.meshgrid(np.arange(NX + 1), np.arange(NY + 1), indexing="ij")
@@ -1148,14 +1151,15 @@ def verify_link_cf(part, layer_polys, layer_is_cfc, n_loops=2, core_infill=1.0,
                               n_loops=n_loops, core_infill=core_infill, ss=4)
     solid = vox["solid"]
 
-    # 端头插指与台肩保持 100% 实心，仅跨中纯塑芯层做稀疏填充
+    # 端头插指与台肩保持 100% 实心，仅跨中非纤维核心区做稀疏填充（含 CFC 层的端头基体区一并实心对齐 G-code）
     if core_infill < 0.999:
         end_mask = ((xc < UE + 3.0) | (xc > UE + L - 3.0))[:, None] & np.ones((1, NY), bool)
         for k_ in range(NT):
-            sub_is_cfc = any(bool(layer_is_cfc[min(len(layer_is_cfc) - 1, int((zc[k_] - 0.5 * dz + (s + 0.5) * CP.CFC_LH) / CP.CFC_LH))])
-                             for s in range(max(1, int(round(dz / CP.CFC_LH)))))
-            if not sub_is_cfc:
-                vox["gp"][:, :, k_] = np.where(end_mask, vox["solid_frac"][:, :, k_], vox["gp"][:, :, k_])
+            vox["gp"][:, :, k_] = np.where(
+                end_mask,
+                np.maximum(0.0, vox["solid_frac"][:, :, k_] - vox["gf"][:, :, k_]),
+                vox["gp"][:, :, k_],
+            )
 
     # 识别接口接触点（台肩、槽壁、槽顶、槽底、卡子腿）
     BH2 = P.BEAM_H / 2
